@@ -1,0 +1,901 @@
+import test from 'node:test'
+import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import assert from 'node:assert/strict'
+import {
+  configure,
+  defaultConfig,
+  defaultEfforts,
+  parseModels,
+  resolveEffort,
+  roleConfig
+} from '../src/core/effort-router.ts'
+import {
+  adoptWorktreeOrder,
+  changeConfig,
+  extractWorktreePath,
+  initialState,
+  transition
+} from '../src/core/state-machine.ts'
+import {
+  buildMiseSnapshot,
+  readState,
+  stats,
+  snapshotStats,
+  updateState,
+  updateStateAsync,
+  validateGithubIntake
+} from '../src/core/store.ts'
+import {
+  botIdAtFolder,
+  createBotRuntimeLoader,
+  createGithubBridge,
+  githubRepoFromRemote,
+  AutomationMissing,
+  inspectWorkerHandle,
+  loadBotHomeSession,
+  switchTerminal,
+  parseBots,
+  cached,
+  locateCli,
+  revealBoard,
+  webhookUrl,
+  trigger
+} from '../src/bridge.ts'
+
+const catalog = {
+  ok: true,
+  result: [
+    {
+      agent: 'antigravity',
+      models: [
+        { id: 'gemini-4-neon', efforts: ['low', 'medium', 'high', 'xhigh'].map((value) => ({ value })) },
+        { id: 'orchestrator' }
+      ]
+    },
+    {
+      agent: 'codex',
+      models: [{ id: 'gpt-6.3-astra', efforts: ['medium', 'low', 'high', 'persistent', 'high', '--bad'] }]
+    }
+  ]
+}
+test('provider directories support both Orca shapes, preserve legal overrides and avoid persistent by default', () => {
+  const list = parseModels(JSON.stringify(catalog))
+  assert.equal(list.length, 3)
+  assert.deepEqual(parseModels({ result: catalog.result[0] }), list.slice(0, 2))
+  assert.deepEqual(defaultEfforts(list[0].efforts), { easy: 'low', medium: 'medium', hard: 'xhigh' })
+  assert.deepEqual(list[2].efforts, ['medium', 'low', 'high', 'persistent'])
+  assert.equal(roleConfig(list[2]).effortMap.hard, 'high')
+  const cfg = configure(
+    defaultConfig(),
+    { roles: { developer: { agent: 'antigravity', model: 'gemini-4-neon', effortMap: { hard: 'high' } } } },
+    list
+  )
+  assert.equal(resolveEffort(cfg.roles.developer, 'hard').resolved, 'high')
+  assert.throws(() => configure(cfg, { roles: { developer: { model: 'unavailable' } } }, list))
+})
+test('invalid or unsupported effort is downgraded, omitted or explicitly disabled, never invented', () => {
+  const [neon, basic] = parseModels(catalog)
+  assert.deepEqual(resolveEffort(roleConfig(neon), 'medium', 'bogus'), {
+    requested: 'bogus',
+    resolved: 'medium',
+    reason: 'fallback'
+  })
+  assert.deepEqual(resolveEffort(roleConfig(basic), 'hard', 'high'), {
+    requested: 'high',
+    resolved: null,
+    reason: 'unsupported'
+  })
+  assert.equal(resolveEffort(roleConfig(neon), 'easy', null).resolved, null)
+  for (const flags of [[], ['max'], ['high'], ['minimal', 'low'], ['custom'], ['high', 'xhigh']]) {
+    for (const value of Object.values(defaultEfforts(flags)))
+      assert.ok(value === null || flags.includes(value))
+  }
+})
+test('a newly available premium tier still requires a new explicit selection', () => {
+  const config = configure(defaultConfig(), { roles: { developer: { effortMap: { hard: 'persistent' } } } })
+  const role = config.roles.developer
+  const updated = configure(config, { roles: { developer: {} } }, [
+    { ...role, label: 'Astra', efforts: [...role.efforts, 'persistent'] }
+  ])
+  assert.equal(resolveEffort(role, 'hard').requested, 'persistent')
+  assert.equal(resolveEffort(updated.roles.developer, 'hard').resolved, 'xhigh')
+})
+
+test('Mise contains five resolved role routes and compact active orders', () => {
+  const config = configure(defaultConfig(), { roles: { developer: { effortMap: { hard: 'bad' } } } })
+  const state = apply(initialState(config), 'add')
+  const mise = buildMiseSnapshot(state, { agents: 1 })
+  assert.equal(Object.keys(mise.routes).length, 5)
+  assert.equal(mise.routes.developer.hard.resolved, 'xhigh')
+  assert.equal(mise.routes.developer.hard.requested, 'bad')
+  assert.equal(mise.config.roles.developer.effortMap.hard, 'xhigh')
+  assert.equal(mise.runtime.agents, 1)
+  assert.ok(!('history' in mise.orders[0]))
+})
+
+function apply(state, type, fields = {}) {
+  return transition(state, {
+    id: 'one',
+    at: new Date(1700000000000 + state.revision * 1000).toISOString(),
+    type,
+    title: '开发测试',
+    verdict: 'pass',
+    summary: '验证通过',
+    ...fields
+  })
+}
+const auto = () => initialState(configure(defaultConfig(), { mergePolicy: 'auto-merge-after-review' }))
+const start = (state, fields = {}) =>
+  apply(state, 'start', { worktreeId: 'w', dispatchId: 'developer', ...fields })
+const reject = (state, n, fields = {}) =>
+  apply(state, 'review', {
+    sha: 'abcdef' + n,
+    eventId: 'event-' + n,
+    verdict: 'reject',
+    summary: '重复故障',
+    feedback: ['需要补充边界用例'],
+    dispatchId: 'review-' + n,
+    ...fields
+  })
+function accepted(state, id = 'one', tags = []) {
+  let s = start(apply(state, 'add', { id, tags }), { id, worktreeId: 'w-' + id })
+  s = apply(s, 'review', { id, sha: 'abcdef0' })
+  return apply(s, 'accept', { id, sha: 'abcdef0' })
+}
+function broken() {
+  let s = start(apply(auto(), 'add'))
+  s = start(reject(s, 1))
+  s = start(reject(s, 2), { dispatchId: 'new-dev' })
+  return reject(s, 3)
+}
+test('five stages retain evidence and revisions, require review and owner sign-off in manual mode', () => {
+  const original = initialState()
+  const planned = apply(original, 'add', { difficulty: 'easy' })
+  assert.equal(planned.orders[0].stage, 'planned')
+  const building = start(planned, { effort: 'unsafe', sha: '123abcd' })
+  assert.equal(building.orders[0].requestedEffort, 'unsafe')
+  assert.equal(building.orders[0].resolvedEffort, 'low')
+  assert.equal(building.orders[0].candidateSha, '123abcd')
+  assert.equal(building.orders[0].worktreeId, 'w')
+  assert.equal(building.orders[0].dispatchId, 'developer')
+  assert.throws(() => apply(building, 'review', { sha: 'deadbee' }), /SHA/)
+  const proving = apply(building, 'submit', { sha: '123abcd' })
+  assert.throws(() => apply(proving, 'accept'))
+  assert.throws(() => apply(proving, 'review', { sha: '456abcd' }))
+  assert.throws(() => apply(proving, 'review', { dispatchId: 'developer' }))
+  const reviewed = apply(proving, 'review', { dispatchId: 'review' })
+  assert.throws(() => apply(reviewed, 'accept', { dispatchId: 'review' }))
+  const waiting = apply(reviewed, 'accept', { dispatchId: 'accept' })
+  assert.equal(waiting.orders[0].needsYouReason, 'manual-pr')
+  assert.throws(() => apply(waiting, 'merge', { headSha: '123abcd' }))
+  const approved = apply(waiting, 'resolve', { action: 'approve' })
+  assert.equal(approved.mergeQueue[0].manual, true)
+  const merged = apply(approved, 'merge', { headSha: '123abcd' })
+  assert.equal(merged.revision, 7)
+  assert.equal(merged.orders[0].stage, 'merged')
+  assert.equal(merged.orders[0].mergedAt, merged.orders[0].history.at(-1).at)
+  assert.equal(merged.orders[0].history.length, 7)
+  assert.equal(building.orders[0].stage, 'building')
+  assert.deepEqual(proving.orders[0].reviews, [])
+  assert.equal(original.orders.length, 0)
+  assert.equal(buildMiseSnapshot(merged).orders.length, 0)
+})
+test('high-risk tags always require manual sign-off despite automation', () => {
+  for (const tag of ['AUTH', 'billing', 'migration', 'migrations', 'high-risk']) {
+    const state = accepted(auto(), 'one', [tag])
+    assert.equal(state.orders[0].stage, 'needs-you')
+    assert.equal(state.orders[0].needsYouReason, 'high-risk')
+    assert.deepEqual(state.mergeQueue, [])
+    assert.throws(() => apply(state, 'merge', { headSha: 'abcdef0' }))
+    const approved = apply(state, 'resolve', { action: 'approve' })
+    assert.equal(approved.mergeQueue[0].manual, true)
+    assert.throws(() => apply(approved, 'merge', { headSha: 'aaaabbb' }))
+  }
+})
+test('same event or same candidate never consumes another round, repeats switch A to B', () => {
+  const first = reject(start(apply(auto(), 'add')), 1)
+  const order = first.orders[0]
+  assert.equal(order.retryPath, 'A')
+  assert.equal(order.consecutiveRejects, 1)
+  assert.equal(order.suggestedDifficulty, 'medium')
+  assert.deepEqual(order.reviews[0].feedback, ['需要补充边界用例'])
+  assert.equal(reject(first, 2, { eventId: 'event-1' }), first)
+  assert.equal(reject(first, 1, { eventId: 'fresh' }), first)
+  const second = reject(start(first), 2)
+  assert.equal(second.orders[0].retryPath, 'B')
+  assert.equal(second.orders[0].suggestedDifficulty, 'hard')
+  assert.throws(() => start(second))
+  assert.throws(() => start(second, { dispatchId: 'new', worktreeId: 'wrong' }))
+  const third = start(second, { dispatchId: 'new' })
+  assert.equal(third.orders[0].difficulty, 'hard')
+  assert.equal(third.orders[0].resolvedEffort, 'xhigh')
+  assert.equal(reject(third, 1, { eventId: 'late' }), third)
+  assert.throws(() => apply(third, 'review', { sha: '999abcd', dispatchId: 'developer' }), /独立/)
+})
+test('third rejection atomically freezes work and keeps the full feedback trail', () => {
+  const state = broken()
+  const o = state.orders[0]
+  assert.equal(o.circuitBroken, true)
+  assert.equal(o.stage, 'needs-you')
+  assert.equal(o.needsYouReason, 'circuit-broken')
+  assert.equal(o.reviews.length, 3)
+  assert.equal(o.consecutiveRejects, 3)
+  assert.equal(state.revision, 7)
+  assert.equal(reject(state, 3, { eventId: 'other' }), state)
+  for (const type of ['start', 'accept', 'review', 'submit', 'merge']) {
+    assert.throws(() => apply(state, type, { sha: '1234567' }), /冻结/)
+  }
+})
+test('operator can reset, direct rework or cancel without manufacturing an approval', () => {
+  const state = broken()
+  for (const action of ['approve', 'rework']) {
+    const s = apply(state, 'resolve', { action, note: '按验证记录重修' })
+    assert.equal(s.orders[0].circuitBroken, false)
+    assert.equal(s.orders[0].consecutiveRejects, 0)
+    assert.equal(s.orders[0].history.at(-1).summary, '按验证记录重修')
+    assert.equal(s.orders[0].approvedSha, undefined)
+    assert.deepEqual(s.mergeQueue, [])
+    const next = reject(start(s), 4)
+    assert.equal(next.orders[0].reviews.at(-1).round, 1)
+  }
+  const cancelled = apply(state, 'resolve', { action: 'cancel' })
+  assert.equal(stats(cancelled.orders).needsYou, 0)
+  assert.equal(buildMiseSnapshot(cancelled).orders.length, 0)
+  assert.throws(() => start(cancelled))
+})
+test('acceptance rejection invalidates review, explicit escalation and custom limits work', () => {
+  const reviewed = apply(start(apply(auto(), 'add')), 'review', { sha: 'abcdef1' })
+  const failed = apply(reviewed, 'accept', { verdict: 'reject', escalate: true })
+  assert.equal(failed.orders[0].reviewedSha, undefined)
+  assert.equal(failed.orders[0].retryPath, 'B')
+  assert.equal(apply(failed, 'accept', { sha: 'abcdef1', verdict: 'reject' }), failed)
+  for (const maxReviewRounds of [0, 11, 1.5])
+    assert.throws(() => configure(defaultConfig(), { maxReviewRounds }))
+  const s = initialState(configure(defaultConfig(), { maxReviewRounds: 1 }))
+  assert.ok(reject(start(apply(s, 'add')), 1).orders[0].circuitBroken)
+})
+test('FIFO requires exact approved HEAD and handles stricter policy while queued', () => {
+  const queue = accepted(accepted(auto()), 'two')
+  assert.deepEqual(
+    queue.mergeQueue.map((e) => e.orderId),
+    ['one', 'two']
+  )
+  assert.throws(() => apply(queue, 'merge', { id: 'two', headSha: 'abcdef0' }))
+  assert.throws(() => apply(queue, 'merge', { headSha: 'abcdef1' }))
+  const first = apply(queue, 'merge', { headSha: 'abcdef0' })
+  assert.equal(first.mergeQueue.length, 1)
+  assert.equal(first.orders[0].stage, 'merged')
+  const strict = changeConfig(first, defaultConfig())
+  assert.equal(strict.orders[1].needsYouReason, 'manual-pr')
+  assert.equal(strict.mergeQueue.length, 0)
+})
+test('fixed CLI path, concurrent cache hits and stale fallback', async () => {
+  assert.equal(locateCli('/path with spaces/orca'), '/path with spaces/orca')
+  let n = 0
+  const cache = cached(async () => {
+    if (n++) throw Error('offline')
+    return 12
+  }, 0)
+  assert.deepEqual(await Promise.all([cache(), cache()]), [
+    { value: 12, stale: false },
+    { value: 12, stale: false }
+  ])
+  assert.equal(n, 1)
+  assert.deepEqual(await cache(true), { value: 12, stale: true })
+  assert.deepEqual(await cache(), { value: 12, stale: true })
+  assert.equal(n, 2)
+})
+test('webhook transport blocks redirects, strips errors and sends no order content', async (t) => {
+  assert.equal(webhookUrl('http://localhost:8181/a'), 'http://localhost:8181/a')
+  assert.throws(() => webhookUrl('http://127.1/'))
+  assert.throws(() => webhookUrl('http://127.0.0.1@other.test/'))
+  const mock = t.mock.method(globalThis, 'fetch', async (_url, opts) => {
+    assert.equal(opts.redirect, 'error')
+    assert.deepEqual(JSON.parse(opts.body), { source: 'relaypod', intent: 'wake' })
+    return new Response(null, { status: 202 })
+  })
+  assert.equal((await trigger('https://example.test/key', 'wake')).status, 202)
+  mock.mock.mockImplementation(async () => {
+    throw Error('sensitive URL')
+  })
+  await assert.rejects(
+    trigger('https://example.test/key', 'test'),
+    (err) => !err.message.includes('sensitive')
+  )
+})
+
+test('adopt is atomic and idempotent, excludes duplicate active trees and retains metadata on rework', () => {
+  const base = auto()
+  const input = {
+    id: 'one',
+    title: '纳管',
+    at: '2026-01-01',
+    workspaceId: 'w',
+    branch: 'feature',
+    hostId: 'local',
+    path: '/work',
+    name: '工单',
+    eventId: 'adopt:w'
+  }
+  const state = adoptWorktreeOrder(base, input)
+  assert.equal(state.revision, 1)
+  assert.equal(state.orders[0].stage, 'building')
+  assert.equal(state.orders[0].worktreeId, 'w')
+  assert.equal(state.orders[0].worktree.adopted, true)
+  assert.equal(base.orders.length, 0)
+  assert.equal(adoptWorktreeOrder(state, input), state)
+  const other = { ...input, id: 'two', eventId: 'adopt:two' }
+  assert.throws(() => adoptWorktreeOrder(state, other), /纳管/)
+  assert.throws(() => start(apply(state, 'add', { id: 'two' }), { id: 'two' }), /纳管/)
+  assert.throws(() => adoptWorktreeOrder(base, { ...input, workspaceId: ' w' }), /编号/)
+  const retry = reject(state, 1)
+  assert.throws(() => start(retry, { worktreeId: 'other' }), /沿用/)
+  assert.deepEqual(start(retry).orders[0].worktree, state.orders[0].worktree)
+  const cancelled = apply(broken(), 'resolve', { action: 'cancel' })
+  assert.equal(adoptWorktreeOrder(cancelled, other).orders.length, 2)
+  const merged = apply(accepted(auto()), 'merge', { headSha: 'abcdef0' })
+  assert.equal(adoptWorktreeOrder(merged, { ...other, workspaceId: 'w-one' }).orders.length, 2)
+})
+
+test('Bot identity requires a direct local Bot folder and a regular, valid descriptor', (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'relaypod-focus-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const root = join(home, '.orca', 'bots')
+  const folder = join(root, 'display-name')
+  const outside = join(home, '.orca', 'bots-other', 'display-name')
+  const nested = join(folder, 'child')
+  const put = (dir, id) => writeFileSync(join(dir, 'bot.json'), JSON.stringify({ id }))
+  for (const dir of [folder, outside, nested]) {
+    mkdirSync(dir, { recursive: true })
+    put(dir, 'bot_123-a')
+  }
+  assert.equal(botIdAtFolder(folder + '/', home), 'bot_123-a')
+  for (const dir of [root, outside, nested, 'display-name', nested + '/..', join(root, 'missing')]) {
+    assert.equal(botIdAtFolder(dir, home), null)
+  }
+  symlinkSync(outside, join(root, 'link'))
+  assert.equal(botIdAtFolder(join(root, 'link'), home), null)
+  const fake = join(root, 'fake')
+  mkdirSync(fake)
+  assert.equal(botIdAtFolder(fake, home), null)
+  symlinkSync(join(outside, 'bot.json'), join(fake, 'bot.json'))
+  assert.equal(botIdAtFolder(fake, home), null)
+  put(folder, '../escape')
+  assert.equal(botIdAtFolder(folder, home), null)
+  writeFileSync(join(folder, 'bot.json'), '{')
+  assert.equal(botIdAtFolder(folder, home), null)
+})
+
+test('Bot directory uses the local CLI specialty without exposing chat or linked account data', () => {
+  const bot = {
+    id: 'abc-123',
+    name: '示例',
+    paused: false,
+    specialty: '日常\n 协调',
+    chats: ['private'],
+    linked: ['x']
+  }
+  assert.deepEqual(
+    parseBots([
+      bot,
+      { ...bot, id: '../x' },
+      { ...bot, paused: true },
+      { ...bot, on: 'remote' },
+      { ...bot, server: 'paired' }
+    ]),
+    [
+      {
+        id: 'abc-123',
+        name: '示例',
+        purpose: '日常 协调',
+        agent: null,
+        isLocal: true,
+        environment: null,
+        transport: 'local-file'
+      }
+    ]
+  )
+  assert.equal(parseBots([{ ...bot, purpose: 'x'.repeat(150) }])[0].purpose.length, 120)
+})
+
+test('local worktree paths match CLI and host forms in both adoption directions', () => {
+  const host = 'identity:wt2:local:123'
+  assert.equal(extractWorktreePath('repo::/a/b//'), '/a/b')
+  assert.equal(extractWorktreePath('/a/b/'), '/a/b')
+  assert.equal(extractWorktreePath(host, '/a/b/'), '/a/b')
+  assert.equal(extractWorktreePath('repo::/'), '/')
+  for (const id of [host, 'repo::relative', undefined, 'relative'])
+    assert.equal(extractWorktreePath(id), undefined)
+  const input = {
+    workspaceId: host,
+    path: '/a/b/',
+    hostId: 'local',
+    id: 'host',
+    title: 'tree',
+    at: '2026-01-01'
+  }
+  const worktreeId = 'repo::/a/b'
+  const cli = start(apply(auto(), 'add'), { worktreeId })
+  assert.throws(() => adoptWorktreeOrder(cli, input), /纳管/)
+  assert.equal(adoptWorktreeOrder(cli, { ...input, hostId: 'ssh:test' }).orders.length, 2)
+  const adopted = adoptWorktreeOrder(auto(), input)
+  assert.throws(() => start(apply(adopted, 'add'), { worktreeId }), /纳管/)
+  assert.throws(() => adoptWorktreeOrder(adopted, { ...input, id: 'copy', workspaceId: '/a/b' }), /纳管/)
+})
+
+test('Bot runtime projects only known fields, coalesces reads and expires per identity', async (t) => {
+  let now = 100
+  t.mock.method(Date, 'now', () => now)
+  const calls = []
+  const name = '工厂 A'
+  const load = createBotRuntimeLoader(async (argv, timeout) => {
+    calls.push([argv, timeout])
+    const item = {
+      number: 1,
+      title: '事项',
+      status: 'in_progress',
+      links: [{ kind: 'dispatch', ref: 'd' }],
+      chat: 'private'
+    }
+    const worker = {
+      id: 'a',
+      title: '审查',
+      state: 'working',
+      agent: 'codex',
+      dispatchId: 'd',
+      workspace: '/repo',
+      source: 'private'
+    }
+    const items =
+      argv[1] === 'item'
+        ? [
+            null,
+            item,
+            { ...item, number: Infinity },
+            { ...item, status: 'constructor' },
+            { ...item, title: {} }
+          ]
+        : [worker, { ...worker, state: 'completed' }, { ...worker, id: null }]
+    return { ok: true, result: { botName: name, botId: 'bot', items } }
+  })
+  const [a, b] = await Promise.all([load(name, 'bot'), load(name, 'bot')])
+  assert.deepEqual(
+    calls,
+    ['item', 'work'].map((kind) => [['bot', kind, 'list', '--bot', name, '--json'], 2500])
+  )
+  assert.deepEqual(a, {
+    items: [{ number: 1, title: '事项', status: 'in_progress', dispatchIds: ['d'] }],
+    workers: [
+      { id: 'a', title: '审查', state: 'working', agent: 'codex', dispatchId: 'd', workspace: '/repo' }
+    ],
+    stale: false
+  })
+  assert.deepEqual(b, JSON.parse(JSON.stringify(a)))
+  now += 3500
+  await load(name, 'bot')
+  assert.equal(calls.length, 2)
+  now += 600
+  await load(name, 'bot')
+  assert.equal(calls.length, 4)
+  assert.deepEqual(await load(name, 'other'), { items: [], workers: [], stale: true })
+  await assert.rejects(load('--json', 'bot'))
+  assert.equal(calls.length, 6)
+})
+
+test('Bot runtime degrades each command independently on timeout or a malformed envelope', async () => {
+  const load = createBotRuntimeLoader(async ([, kind, , , name]) => {
+    if (kind === 'item') {
+      if (name === 'a') throw Error('timeout')
+      return {
+        ok: true,
+        result: { botName: name, botId: 'id', items: [{ number: 2, title: 'x', status: 'needs_you' }] }
+      }
+    }
+    if (name === 'b') return { ok: true, result: { items: {} } }
+    return { ok: true, result: { items: [{ id: 'w', title: 'work', state: 'running' }] } }
+  })
+  const a = await load('a', 'id')
+  assert.equal(a.stale, true)
+  assert.deepEqual(a.items, [])
+  assert.equal(a.workers[0].id, 'w')
+  const b = await load('b', 'id')
+  assert.equal(b.stale, true)
+  assert.equal(b.items[0].number, 2)
+  assert.deepEqual(b.workers, [])
+})
+
+test('fixed role depths agree across Mise routes, including omission, without changing graded defaults', () => {
+  const cfg = defaultConfig()
+  for (const role of ['developer', 'reviewer'])
+    assert.deepEqual(cfg.roles[role].effortMap, { easy: 'low', medium: 'medium', hard: 'xhigh' })
+  for (const role of ['scheduler', 'planner', 'acceptance']) {
+    assert.deepEqual(Object.values(cfg.roles[role].effortMap), ['medium', 'medium', 'medium'])
+    for (const value of ['high', null]) {
+      const effortMap = { easy: value, medium: value, hard: value }
+      const saved = configure(cfg, { roles: { [role]: { effortMap } } })
+      const mise = buildMiseSnapshot(initialState(saved))
+      for (const route of Object.values(mise.routes[role])) {
+        assert.equal(route.resolved, value)
+        assert.equal(route.reason, value ? 'supported' : 'omitted')
+      }
+    }
+  }
+})
+
+test('worker navigation uses bounded identifiers and only the explicit CLI confirmation', async () => {
+  const calls = []
+  const query = async (args) => {
+    calls.push(args)
+    return {
+      ok: true,
+      result: {
+        worker: {
+          dispatchId: 'ctx_A-1',
+          effects: [{ kind: 'terminal', sessionId: 'chat-1', surface: 'background' }],
+          agentTerminalHandle: 'structworker_test',
+          worktreeId: '/repo',
+          private: 'ignored'
+        },
+        projection: { resource: { releaseState: 'released' } },
+        dispatch: { processIncarnation: 'structured:other' },
+        bot: 'Bot',
+        chats: [
+          { id: 'old', home: true, closed: true },
+          { id: 'current', home: true, closed: false, lastSaid: 'private' }
+        ],
+        navigated: true
+      }
+    }
+  }
+  assert.deepEqual(await inspectWorkerHandle('ctx_A-1', query), {
+    agentTerminalHandle: null,
+    sessionId: 'chat-1',
+    surface: 'background',
+    released: true,
+    worktreeId: '/repo'
+  })
+  assert.equal(await loadBotHomeSession('Bot', query), 'current')
+  assert.deepEqual(await switchTerminal('term_t1', query), { navigated: true })
+  assert.deepEqual(calls, [
+    ['orchestration', 'worker-show', '--dispatch', 'ctx_A-1', '--json', '--full'],
+    ['bot', 'chats', '--bot', 'Bot', '--json'],
+    ['terminal', 'switch', '--terminal', 'term_t1', '--json']
+  ])
+  for (const id of ['--json', 'abc', 'ctx_', 'ctx_1\n', 'ctx_X;id', 'ctx_' + '1'.repeat(300)])
+    await assert.rejects(inspectWorkerHandle(id, query))
+  for (const handle of [
+    'term_',
+    'structworker_test',
+    'structworker_;id',
+    'orca_session_id:--all',
+    'active',
+    'term_a b'
+  ])
+    await assert.rejects(switchTerminal(handle, query))
+  await assert.rejects(loadBotHomeSession('--all', query))
+  assert.equal(calls.length, 3)
+  await assert.rejects(inspectWorkerHandle('ctx_other', query))
+  await assert.rejects(loadBotHomeSession('other', query))
+  assert.deepEqual(
+    await switchTerminal('orca_session_id:current', async () => ({ result: { navigated: 'true' } })),
+    { navigated: false }
+  )
+  assert.deepEqual(
+    await inspectWorkerHandle('ctx_x', async () => ({
+      result: {
+        dispatch: { processIncarnation: 'structured:chat_2' },
+        worker: {
+          dispatchId: 'ctx_x',
+          effects: [{ kind: 'terminal', sessionId: '--bad' }],
+          agentTerminalHandle: '--json',
+          worktreeId: []
+        }
+      }
+    })),
+    { agentTerminalHandle: null, worktreeId: null, sessionId: 'chat_2', surface: null, released: false }
+  )
+})
+
+function githubFixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'relaypod-github-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
+
+const github = {
+  enabled: true,
+  repo: 'Org_1/repo-2.3',
+  events: ['issue_opened'],
+  fromAuthor: 'a-2',
+  automationId: null
+}
+test('GitHub intake validates persisted fields and cannot be changed by ordinary config patches', (t) => {
+  const path = join(githubFixture(t), 'state.json')
+  const state = initialState()
+  const read = (value) => {
+    state.config.githubIntake = value
+    writeFileSync(path, JSON.stringify(state))
+    return readState(path).config.githubIntake
+  }
+  assert.deepEqual(read(github), github)
+  assert.throws(() => configure(state.config, { githubIntake: github }), /未知配置/)
+  for (const patch of [
+    { enabled: 'yes' },
+    { repo: '' },
+    { repo: 'a/b/c' },
+    { repo: 'a/b from=me' },
+    { repo: 'a/b;exit' },
+    { repo: "a/b'" },
+    { repo: 'a/b\n' },
+    { repo: ['a/b'] },
+    { enabled: false, repo: 'a/b$' },
+    { events: [] },
+    { events: ['issue_opened', 'issue_opened'] },
+    { events: ['pr_opened --on'] },
+    { events: 'pr_opened' },
+    { fromAuthor: '-abc' },
+    { fromAuthor: 'abc-' },
+    { fromAuthor: 'a_b' },
+    { fromAuthor: 'a'.repeat(40) },
+    { fromAuthor: 'dev --on' },
+    { fromAuthor: '@dev' },
+    { fromAuthor: '' },
+    { fromAuthor: undefined },
+    { automationId: '--help' },
+    { automationId: 'id\n' },
+    { automationId: undefined },
+    { automationId: 123 },
+    { extra: '--prompt' }
+  ])
+    assert.throws(() => read({ ...github, ...patch }), /工单库/, JSON.stringify(patch))
+  for (const bad of [null, [], false]) assert.throws(() => read(bad))
+  for (const fromAuthor of [null, 'a', 'a'.repeat(39)]) validateGithubIntake({ ...github, fromAuthor })
+  assert.equal(read({ ...github, enabled: false, repo: '', automationId: 'auto-1' }).repo, '')
+})
+
+test('GitHub remote parsing accepts only exact GitHub origin URLs and optional .git', () => {
+  for (const prefix of ['git@github.com:', 'https://github.com/', 'ssh://git@github.com/'])
+    for (const suffix of ['', '.git', '.git/'])
+      assert.equal(githubRepoFromRemote(prefix + 'Org/repo.name' + suffix), 'Org/repo.name')
+  for (const url of [
+    'git@gitlab.com:a/b',
+    'https://github.com.evil/a/b',
+    'https://github.com/a/b/tree/master',
+    'https://token@github.com/a/b.git',
+    'ssh://git@github.com/a/b?x',
+    'https://github.com/a/b --on'
+  ])
+    assert.equal(githubRepoFromRemote(url), null)
+})
+
+test('GitHub probes cache by Bot, deduplicate origin, verify ownership, isolate failures and ambiguity', async (t) => {
+  const dir = githubFixture(t)
+  const repos = ['z/z', 'a/a', 'z/z', 'not/git', 'remote/repo'].map((repo, i) => {
+    const path = join(dir, String(i))
+    mkdirSync(join(path, '.git'), { recursive: true })
+    writeFileSync(
+      join(path, '.git/config'),
+      [
+        '[remote "upstream"]',
+        'url = https://github.com/ignore/me',
+        '[remote "origin"]',
+        '  url = "git@github.com:' + repo + '.git"',
+        '[remote "other"]',
+        'url = https://github.com/wrong/repo'
+      ].join('\n')
+    )
+    return { path, kind: i === 3 ? 'folder' : 'git', hostId: i === 4 ? 'remote' : 'local' }
+  })
+  const name = 'Relaypod · GitHub 自动调度 (z/z)'
+  const managed = { bot: { botId: 'A' }, id: 'managed', name, enabled: false }
+  const automations = [
+    { ...managed, id: 'foreign', bot: { botId: 'B' } },
+    { ...managed, id: 'personal', name: 'user rule' },
+    managed
+  ]
+  const calls = []
+  let offline = false
+  const { loadBotGithubStatus: load } = createGithubBridge(async (args, timeout) => {
+    assert.ok(timeout > 0 && timeout <= 4500)
+    calls.push(args)
+    if (args[0] === 'repo' && offline) throw Error('timeout')
+    return { result: { repos, connected: ['github'], automations } }
+  })
+  for (const bad of ['--bot', 'bad;echo', 'bad\nname', 'bad"']) await assert.rejects(load('A', bad))
+  assert.equal(calls.length, 0)
+  const status = await load('A', '调度 Bot', 'personal')
+  assert.deepEqual(status, {
+    connected: true,
+    stale: false,
+    repoCandidates: ['a/a', 'z/z'],
+    managedAutomation: { id: 'managed', name, enabled: false }
+  })
+  await load('A', '调度 Bot', 'personal')
+  assert.deepEqual(calls, [
+    ['automations', 'trigger-options', '--bot', '调度 Bot', '--json'],
+    ['repo', 'list', '--json'],
+    ['automations', 'list', '--json']
+  ])
+  offline = true
+  const other = await load('B', 'Bot', 'managed')
+  assert.equal(other.managedAutomation.id, 'foreign')
+  assert.equal(other.stale, true)
+  assert.equal(other.connected, true)
+  assert.deepEqual(other.repoCandidates, [])
+  automations.push({ ...managed, id: 'another' })
+  assert.equal((await load('A', 'Bot', 'another')).managedAutomation.id, 'another')
+  await assert.rejects(load('A', 'Bot', null, 'save'), /核验/)
+})
+
+test('only confirmed missing edits recreate or clear a managed automation', async () => {
+  const calls = []
+  let missing = false
+  const { syncGithubAutomation: sync } = createGithubBridge(async (args) => {
+    calls.push(args[1])
+    if (args[1] === 'edit') throw missing ? new AutomationMissing() : Error('timeout')
+    return { result: { automation: { id: 'new' } } }
+  })
+  const params = {
+    botId: 'bot-a',
+    botName: 'Bot',
+    skillPath: '/bot/skills/relaypod-scheduler/SKILL.md',
+    intake: { ...github, automationId: 'old' },
+    managedAutomation: { id: 'old', name: 'Relaypod · GitHub 自动调度 (org/repo)', enabled: true }
+  }
+  await assert.rejects(sync({ ...params, managedAutomation: { id: 'old', name: 'personal' } }))
+  await assert.rejects(sync({ ...params, intake: { ...params.intake, repo: 'org/repo --json' } }))
+  await assert.rejects(sync(params))
+  assert.deepEqual(calls, ['edit'])
+  missing = true
+  assert.equal((await sync(params)).id, 'new')
+  assert.equal(await sync({ ...params, intake: { ...params.intake, enabled: false } }), null)
+  assert.deepEqual(calls, ['edit', 'edit', 'create', 'edit'])
+})
+
+test('a pending GitHub edit holds the state lock and cannot duplicate its revision', async (t) => {
+  const file = join(githubFixture(t), 'state.json')
+  const gate = Promise.withResolvers()
+  const write = updateStateAsync(file, 0, async (state) => {
+    await gate.promise
+    return { ...state, revision: 1, config: { ...state.config, githubIntake: github } }
+  })
+  assert.throws(() => updateState(file, 0, (s) => s), /正在写入/)
+  await assert.rejects(
+    updateStateAsync(file, 0, async (s) => s),
+    /正在写入/
+  )
+  gate.resolve()
+  await write
+  await assert.rejects(
+    updateStateAsync(file, 0, async (s) => s),
+    /revision/
+  )
+  assert.deepEqual(readState(file).config.githubIntake, github)
+})
+
+test('each gate creates a specific decision with ordered, explained actions and the right evidence', () => {
+  const manual = accepted(initialState())
+  const risk = accepted(auto(), 'one', ['auth'])
+  const circuit = broken()
+  for (const [state, question, actions, label] of [
+    [manual, '审查与验收已通过，是否批准放行交付？', ['approve', 'rework', 'cancel'], '批准放行'],
+    [risk, '涉及高危变更，审查与验收已通过，是否批准放行？', ['approve', 'rework', 'cancel'], '批准放行'],
+    [circuit, '连续 3 轮审查未通过已熔断，下一步如何处理？', ['rework', 'approve', 'cancel'], '打回重修']
+  ]) {
+    const { needsYouCard: card, candidateSha } = state.orders[0]
+    assert.equal(card.question, question)
+    assert.ok(card.context.includes(candidateSha))
+    assert.deepEqual(
+      card.options.map((o) => o.action),
+      actions
+    )
+    assert.ok(card.options.every((o) => o.detail && o.label))
+    assert.deepEqual(
+      card.options.filter((o) => o.recommended).map((o) => o.label),
+      [label]
+    )
+  }
+  assert.match(risk.orders[0].needsYouCard.context, /auth[^]*审查通过[^]*验收通过/)
+  assert.match(circuit.orders[0].needsYouCard.context, /重复故障/)
+  const strict = changeConfig(accepted(auto()), defaultConfig())
+  assert.deepEqual(strict.orders[0].needsYouCard, manual.orders[0].needsYouCard)
+  const one = initialState(configure(defaultConfig(), { maxReviewRounds: 1 }))
+  const rejected = reject(start(apply(one, 'add')), 1)
+  assert.match(rejected.orders[0].needsYouCard.question, /连续 1 轮/)
+})
+
+test('a native Item binds once per pending decision and follows the owner record on resolution', () => {
+  const state = accepted(accepted(initialState()), 'two')
+  for (const item of [0, -1, 1.2, Number.MAX_SAFE_INTEGER + 1, '1'])
+    assert.throws(() => apply(state, 'link-item', { item }))
+  const linked = apply(state, 'link-item', { item: 42 })
+  assert.equal(state.orders[0].needsYouCard.orcaItemNumber, undefined)
+  assert.equal(apply(linked, 'link-item', { item: 42 }), linked)
+  assert.throws(() => apply(linked, 'link-item', { item: 43 }))
+  assert.throws(() => apply(linked, 'link-item', { id: 'two', item: 42 }))
+  for (const action of ['approve', 'rework', 'cancel']) {
+    const result = apply(linked, 'resolve', { action, note: '原文', eventId: 'owner-42' })
+    const o = result.orders[0]
+    assert.equal(o.needsYouCard, undefined)
+    assert.equal(o.history.at(-1).orcaItemNumber, 42)
+    assert.equal(o.history.at(-1).summary, '原文')
+    assert.equal(o.history.at(-1).action, action)
+    assert.equal(apply(result, 'resolve', { action, eventId: 'owner-42' }), result)
+    assert.throws(() => apply(result, 'link-item', { item: 42 }))
+  }
+})
+
+test('merge windows use local calendar boundaries, merge timestamps and bounded history', () => {
+  const now = new Date(2024, 2, 1, 23, 59, 59).getTime()
+  const at = (days, hour = 0, minute = 0) => new Date(2024, 2, 1 - days, hour, minute).toISOString()
+  const merged = (days, hour, minute) => ({ stage: 'merged', updatedAt: at(days, hour, minute) })
+  const result = snapshotStats([
+    merged(0), merged(0, 3, 59), merged(0, 4), merged(0, 20), merged(1, 23, 59),
+    { ...merged(0), mergedAt: at(6), history: [{ stage: 'merged', at: at(0) }] },
+    { ...merged(0), history: [{ stage: 'merged', at: at(15) }, { stage: 'merged', at: at(7) }] },
+    merged(29), merged(30), merged(800), merged(-1),
+    { ...merged(0), stage: 'building' }, { ...merged(0), cancelledAt: at(0) }
+  ], now)
+  const windows = result.mergeWindows
+  const counts = key => windows[key].buckets.map(b => b.count)
+  assert.deepEqual(counts('today'), [2, 1, 0, 0, 0, 1])
+  assert.deepEqual(windows.today.buckets.map(b => b.label), ['00–04', '04–08', '08–12', '12–16', '16–20', '20–24'])
+  assert.deepEqual(counts('7d'), [1, 0, 0, 0, 0, 1, 4])
+  assert.deepEqual(counts('30d'), [1, ...Array(21).fill(0), 1, 1, 0, 0, 0, 0, 1, 4])
+  assert.deepEqual(windows['30d'].buckets[28], { label: '2024-02-29', count: 1 })
+  assert.equal(result.merged7d, 6)
+  assert.deepEqual(result.daily[5], { date: '2024-02-29', count: 1 })
+  assert.equal(windows.all.total, 10)
+  assert.equal(counts('all').length, 12)
+  assert.equal(counts('all')[0], 1)
+  assert.equal(counts('all')[11], 9)
+  for (const key of Object.keys(windows))
+    assert.equal(windows[key].total, counts(key).reduce((a, b) => a + b))
+  assert.deepEqual(JSON.parse(JSON.stringify(windows)), windows)
+  assert.deepEqual(snapshotStats([], now).mergeWindows.all.buckets.map(b => b.count), Array(12).fill(0))
+})
+
+test('merge windows skip invalid timestamps and fall back to valid history or updates', () => {
+  const now = new Date(2026, 11, 30, 12).getTime()
+  const today = new Date(now).toISOString()
+  const yesterday = new Date(2026, 11, 29, 12).toISOString()
+  const invalid = ['invalid', new Date(0).toISOString(), new Date(-1).toISOString()]
+  const orders = invalid.flatMap(at => {
+    const order = { stage: 'merged', mergedAt: at, history: [{ stage: 'merged', at }] }
+    return [
+      { ...order, updatedAt: at },
+      { ...order, updatedAt: today },
+      { ...order, updatedAt: today, history: [{ stage: 'merged', at: yesterday }, ...order.history] }
+    ]
+  })
+  const result = snapshotStats(orders, now)
+  assert.equal(result.merged, 9)
+  assert.equal(result.mergeWindows.today.total, 3)
+  assert.equal(result.mergeWindows.all.total, 6)
+  assert.deepEqual(result.mergeWindows.all.buckets.map(b => b.count), [...Array(11).fill(0), 6])
+})
+
+test('board navigation resolves local and published plugin keys without opening forks', async () => {
+  for (const pluginKey of ['local.relaypod', 'jdbsh-AI.relaypod', 'jdbsh-ai.relaypod']) {
+    const calls = []
+    await revealBoard(async args => {
+      calls.push(args)
+      return { result: { plugins: [
+        { pluginKey: 'other.relaypod', status: 'running' },
+        { pluginKey, status: 'running' }
+      ] } }
+    })
+    assert.deepEqual(calls, [
+      ['plugin', 'list', '--json'],
+      ['plugin', 'open', pluginKey, '--panel', 'factory-board', '--json']
+    ])
+  }
+  for (const plugins of [
+    [{ pluginKey: 'local.relaypod', status: 'disabled' }],
+    ['local.relaypod', 'jdbsh-AI.relaypod'].map(pluginKey => ({ pluginKey, status: 'running' }))
+  ]) {
+    await assert.rejects(revealBoard(async () => ({ result: { plugins } })), /Relaypod/)
+  }
+})

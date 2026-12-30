@@ -1,0 +1,56 @@
+# Relaypod v1.0.0 verification
+
+The release candidate is a self-contained Orca plugin. The repository root contains the v2 manifest, MIT license, Worker, HTML panel, scheduler instructions and CLI. No build or npm install is required to run it.
+
+## Release checks
+
+| Check | Result |
+| --- | --- |
+| Node 24 tests | 112 passed, no failures or skips |
+| Orca test runner | 169 passed, including the 112 Node tests and 57 Worker tests |
+| Orca types, validation, inspection and checks | Types generated. All three checks returned `valid: true` with no errors or reported warnings. |
+| TypeScript | Strict type checking passed with no output emitted |
+| Release entry | Root-level version `1.0.0` with no subdirectory required |
+| Browser | Chrome at 1× and 2×, light and dark, English, Simplified Chinese and Japanese, 300/320/380 CSS pixels. No horizontal overflow in the 36 combinations. Unsupported locale fallback also passed. |
+| Merge heatmap | 6 four-hour slots, 7 weekdays, 30 daily cells in 3 rows and 12 historical intervals. Click, Enter, Space, focus retention and refresh checks passed. |
+| Documentation | Local links and temporary-ledger examples checked in all three languages |
+| Packaging | Tracked release files passed the privacy keyword scan and Git whitespace checks |
+
+The browser exercises the real panel and Worker with simulated Orca services. Tests cover local and paired Bot selection, store isolation, Webhook handling, GitHub intake, decision reconciliation, exact-SHA admission, retry limits and timestamp handling. The navigation tests simulate both development and installed plugin keys. Live installation, marketplace indexing, external delivery and remote Bot execution are outside these checks.
+
+## Visual assets
+
+| Asset | Dimensions | Bytes |
+| --- | ---: | ---: |
+| [Icon](../assets/icon.png) | 512 × 512 | 32,022 |
+| [Cover](../assets/cover.png) | 1600 × 1000 | 661,001 |
+| [Map, dark](../assets/screenshot-map-dark.png) | 1280 × 800 | 435,160 |
+| [Map, light](../assets/screenshot-map-light.png) | 1280 × 800 | 406,557 |
+| [Loop](../assets/screenshot-loop.png) | 1280 × 800 | 410,443 |
+| [Workflow](workflow-demo.gif) | 1200 × 480 | 586,056 |
+
+The five manifest PNGs total 1,945,183 bytes. The workflow loops for eight seconds at 15 fps. Three decoded frames were checked for legibility and clipping. Screenshots use the English in-memory demo.
+
+## Reproduce from the repository root
+
+```sh
+node --test test/*.test.mjs
+orca plugin types . --json
+orca plugin validate . --json
+orca plugin inspect . --json
+orca plugin check . --json
+orca plugin test . --json
+orca plugin release-entry . --json
+git diff --check
+```
+
+The release entry reads committed HEAD. For optional checks, keep TypeScript, `@types/node` and Playwright in an external tools directory. Set `TOOLS` to its `node_modules` directory and install Chrome separately.
+
+```sh
+"$TOOLS/.bin/tsc" --noEmit --typeRoots "$PWD/.orca/types,$TOOLS/@types"
+for scale in 1 2; do
+  PLAYWRIGHT_MODULE="$TOOLS/playwright" RELAYPOD_DPR="$scale" node scripts/panel-smoke.mjs
+done
+```
+
+The smoke script prints its temporary screenshot directory. Use `RELAYPOD_SHOTS` to choose another destination. Keep development screenshots separate from release assets.

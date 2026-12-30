@@ -1,0 +1,430 @@
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync
+} from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, isAbsolute, join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { check, configure, defaultConfig, field, resolveEffort, roleConfig } from './effort-router.ts'
+import { defaultNeedsYouCard, initialState, validateTree } from './state-machine.ts'
+import { validatePending } from '../remote-ledger.ts'
+import { levels, roles, stages, validEnvironment } from './types.ts'
+import type { FactoryState, GithubIntakeConfig, MergeWindows, NeedsYouCard, WorkOrder } from './types.ts'
+
+export function defaultStatePath(): string {
+  return join(homedir(), '.relaypod', 'state.json')
+}
+
+export function safeBotId(id: unknown): id is string {
+  return field(id, 128) && /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(id)
+}
+
+export function botStatePath(id: string, home = homedir()): string {
+  check(safeBotId(id), 'Bot ID 无效')
+  return join(home, '.relaypod', 'bots', id + '.json')
+}
+
+export function statePath(setting?: string): string {
+  const file =
+    setting || process.env.RELAYPOD_STATE_FILE || process.env.ORCA_FACTORY_STATE_FILE || defaultStatePath()
+  check(isAbsolute(file) && file.endsWith('.json') && !file.includes('\0'), '工单库须为 .json 绝对路径')
+  return file
+}
+
+export function validGithubRepo(value: unknown): value is string {
+  return field(value) && /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(value)
+}
+
+export function validateGithubIntake(value: unknown): asserts value is GithubIntakeConfig {
+  check(
+    value &&
+      typeof value === 'object' &&
+      !Array.isArray(value) &&
+      Object.keys(value).every((key) =>
+        ['enabled', 'repo', 'events', 'fromAuthor', 'automationId'].includes(key)
+      ),
+    'GitHub 调度配置无效'
+  )
+  const { enabled, repo, events, fromAuthor, automationId } = value as GithubIntakeConfig
+  check(typeof enabled === 'boolean', 'GitHub 调度开关无效')
+  check((!enabled && repo === '') || validGithubRepo(repo), '请填写有效的 GitHub 仓库 owner/repo')
+  check(
+    Array.isArray(events) &&
+      events.length > 0 &&
+      events.length <= 2 &&
+      new Set(events).size === events.length &&
+      events.every((event) => event === 'issue_opened' || event === 'pr_opened'),
+    '请选择新 Issue 或新 PR'
+  )
+  check(
+    fromAuthor === null ||
+      (field(fromAuthor) && /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(fromAuthor)),
+    'GitHub 作者用户名无效'
+  )
+  check(automationId === null || safeBotId(automationId), '自动化 ID 无效')
+}
+
+const validItem = (n: number) => Number.isSafeInteger(n) && n > 0
+const singleLine = (value: string, max: number) =>
+  field(value, max) && !/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(value) && value === value.trim()
+
+function validateCard(card: NeedsYouCard) {
+  check(
+    card &&
+      typeof card === 'object' &&
+      !Array.isArray(card) &&
+      Object.keys(card).every((k) => ['context', 'question', 'options', 'orcaItemNumber'].includes(k)) &&
+      field(card.context, 2000) &&
+      !card.context.includes('\0') &&
+      singleLine(card.question, 140) &&
+      (card.orcaItemNumber == null || validItem(card.orcaItemNumber)) &&
+      Array.isArray(card.options) &&
+      card.options.length === 3,
+    '决策卡无效'
+  )
+  for (const option of card.options) {
+    check(
+      option &&
+        typeof option === 'object' &&
+        !Array.isArray(option) &&
+        Object.keys(option).every((k) => ['action', 'label', 'detail', 'recommended'].includes(k)) &&
+        ['approve', 'rework', 'cancel'].includes(option.action) &&
+        singleLine(option.label, 80) &&
+        !option.label.includes('|') &&
+        (option.detail == null || (singleLine(option.detail, 200) && !option.detail.includes('|'))) &&
+        (option.recommended === undefined || typeof option.recommended === 'boolean'),
+      '决策选项无效'
+    )
+  }
+  check(
+    new Set(card.options.map((o) => o.action)).size === card.options.length &&
+      new Set(card.options.map((o) => o.label)).size === card.options.length &&
+      card.options.filter((o) => o.recommended).length <= 1,
+    '决策选项重复'
+  )
+}
+
+function validate(s: FactoryState) {
+  check(
+    s?.schemaVersion === 1 &&
+      Number.isSafeInteger(s.revision) &&
+      s.revision >= 0 &&
+      Array.isArray(s.orders) &&
+      Array.isArray(s.mergeQueue) &&
+      Array.isArray(s.processedEventIds),
+    '工单库格式无效'
+  )
+  const { config } = s
+  check(config?.mode && config.mergePolicy && config.maxReviewRounds && config.roles, '工单配置不完整')
+  const { attachedBot, githubIntake, ...policy } = config
+  if (githubIntake !== undefined) validateGithubIntake(githubIntake)
+  if (attachedBot?.transport === 'remote-items') {
+    check(
+      attachedBot.isLocal === false &&
+        validEnvironment(attachedBot.environment) &&
+        !s.orders.length &&
+        !s.mergeQueue.length &&
+        !s.processedEventIds.length,
+      '远端绑定或指令镜像无效'
+    )
+    validatePending(s.pending ?? [])
+  } else
+    check(
+      !s.pending &&
+        attachedBot?.isLocal !== false &&
+        attachedBot?.environment == null &&
+        (!attachedBot?.transport || attachedBot.transport === 'local-file'),
+      '本机绑定无效'
+    )
+  if (attachedBot !== undefined) {
+    check(
+      attachedBot &&
+        safeBotId(attachedBot.botId) &&
+        field(attachedBot.name) &&
+        (attachedBot.mode === 'observe' || attachedBot.mode === 'workflow') &&
+        (attachedBot.agent == null || field(attachedBot.agent)) &&
+        (attachedBot.chatId == null || field(attachedBot.chatId)),
+      'Bot 接入配置无效'
+    )
+  }
+  configure(
+    defaultConfig(),
+    policy,
+    Object.values(config.roles).map((r) => ({ ...r, label: r.model }))
+  )
+  for (const role of roles) {
+    const model = config.roles[role]
+    check(
+      model?.effortMap && levels.every((level) => Object.hasOwn(model.effortMap, level)),
+      '模型配置不完整'
+    )
+    roleConfig(model, model.effortMap)
+  }
+  const items = new Set<number>()
+  for (const o of s.orders) {
+    check(
+      stages.includes(o.stage) &&
+        levels.includes(o.difficulty) &&
+        Number.isSafeInteger(o.consecutiveRejects) &&
+        o.consecutiveRejects >= 0 &&
+        (o.retryPath == null || o.retryPath === 'A' || o.retryPath === 'B') &&
+        (o.suggestedDifficulty == null || levels.includes(o.suggestedDifficulty)) &&
+        Array.isArray(o.reviews) &&
+        Array.isArray(o.history) &&
+        o.history.length > 0 &&
+        typeof o.highRisk === 'boolean',
+      '工单记录无效'
+    )
+    if (o.worktree !== undefined) {
+      validateTree(o.worktree)
+      check(
+        !o.worktree.workspaceId || !o.worktreeId || o.worktree.workspaceId === o.worktreeId,
+        '工作区编号冲突'
+      )
+    }
+    for (const step of o.history) {
+      check(step.orcaItemNumber === undefined || validItem(step.orcaItemNumber), '历史 Item 编号无效')
+    }
+    if (o.needsYouCard !== undefined) {
+      check(o.stage === 'needs-you' && !o.cancelledAt, '工单已无待处理决策')
+      validateCard(o.needsYouCard)
+      const item = o.needsYouCard.orcaItemNumber
+      if (item != null) {
+        check(!items.has(item), 'Item 已绑定其他决策')
+        items.add(item)
+      }
+    }
+    check(!o.circuitBroken || o.stage === 'needs-you', '熔断状态无效')
+  }
+  const queued = new Set<string>()
+  for (const entry of s.mergeQueue) {
+    const o = s.orders.find((o) => o.id === entry.orderId)
+    check(
+      !queued.has(entry.orderId) &&
+        o &&
+        !o.cancelledAt &&
+        o.stage === 'proving' &&
+        o.approvedSha &&
+        o.approvedSha === o.reviewedSha &&
+        o.approvedSha === entry.approvedSha &&
+        typeof entry.manual === 'boolean' &&
+        (!o.highRisk || entry.manual) &&
+        (!entry.manual || o.ownerApprovedSha === o.approvedSha),
+      '合并队列无效'
+    )
+    queued.add(entry.orderId)
+  }
+  return s
+}
+
+export function readState(file = statePath()): FactoryState {
+  try {
+    const state = validate(JSON.parse(readFileSync(file, 'utf8')))
+    // Older schema-v1 ledgers have no card. Materialize it without a write or revision bump.
+    for (const order of state.orders) {
+      if (order.stage === 'needs-you' && !order.cancelledAt) order.needsYouCard ??= defaultNeedsYouCard(order)
+    }
+    return state
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return initialState()
+    throw new Error('无法读取工单库，请核对文件格式及权限', { cause: err })
+  }
+}
+
+function lockState(file: string, expected: number) {
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+  const lock = file + '.lock'
+  let fd: number
+  try {
+    fd = openSync(lock, 'wx', 0o600)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'EEXIST') throw new Error('工单库正在写入，请刷新后重试')
+    throw err
+  }
+  const release = () => {
+    closeSync(fd)
+    unlinkSync(lock)
+  }
+  try {
+    writeFileSync(fd, String(process.pid))
+    const previous = readState(file)
+    if (previous.revision !== expected)
+      throw Object.assign(new Error('revision 冲突，请刷新后重试'), { code: 'conflict' })
+    return { previous, release }
+  } catch (err) {
+    release()
+    throw err
+  }
+}
+
+function commitState(file: string, previous: FactoryState, next: FactoryState) {
+  if (next === previous && existsSync(file)) return previous
+  check(next === previous || next.revision === previous.revision + 1, 'revision 必须递增一次')
+  validate(next)
+  const tmp = file + '.' + randomUUID() + '.tmp'
+  const output = openSync(tmp, 'wx', 0o600)
+  try {
+    try {
+      writeFileSync(output, JSON.stringify(next) + '\n')
+      fsyncSync(output)
+    } finally {
+      closeSync(output)
+    }
+    renameSync(tmp, file)
+  } catch (err) {
+    if (existsSync(tmp)) unlinkSync(tmp)
+    throw err
+  }
+  return next
+}
+
+export function updateState(
+  file: string,
+  expected: number,
+  update: (s: FactoryState) => FactoryState
+): FactoryState {
+  const { previous, release } = lockState(file, expected)
+  try {
+    return commitState(file, previous, update(previous))
+  } finally {
+    release()
+  }
+}
+
+// Serialize a remote edit with its local revision check and atomic rename.
+export async function updateStateAsync(
+  file: string,
+  expected: number,
+  update: (s: FactoryState) => Promise<FactoryState>
+): Promise<FactoryState> {
+  const { previous, release } = lockState(file, expected)
+  try {
+    return commitState(file, previous, await update(previous))
+  } finally {
+    release()
+  }
+}
+
+export function stats(orders: WorkOrder[]) {
+  const counts = { running: 0, needsYou: 0, merged: 0, planned: 0 }
+  for (const o of orders) {
+    if (o.cancelledAt) continue
+    if (o.stage === 'needs-you') counts.needsYou++
+    else if (o.stage === 'merged' || o.stage === 'planned') counts[o.stage]++
+    else counts.running++
+  }
+  return counts
+}
+
+export function buildMiseSnapshot(state: FactoryState, runtimeSummary: Record<string, unknown> = {}) {
+  const routes = Object.fromEntries(
+    roles.map((role) => [
+      role,
+      Object.fromEntries(levels.map((level) => [level, resolveEffort(state.config.roles[role], level)]))
+    ])
+  )
+  return {
+    revision: state.revision,
+    config: state.config,
+    routes,
+    stats: stats(state.orders),
+    runtime: runtimeSummary,
+    mergeQueue: state.mergeQueue,
+    orders: state.orders
+      .filter((o) => !o.cancelledAt && o.stage !== 'merged')
+      .map(({ history, reviews, ...order }) => ({
+        ...order,
+        lastReview: reviews.at(-1),
+        lastAction: history.at(-1)
+      }))
+  }
+}
+
+// Map local calendar dates to consecutive integers, even across 23/25-hour DST days.
+const dayNumber = (date: Date) =>
+  Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86400000
+const dayLabel = (day: number) => new Date(day * 86400000).toISOString().slice(0, 10)
+
+// Remote Items use epoch zero when no usable timestamp is available.
+const validMergeTime = (time: number) => Number.isFinite(time) && time > 0
+
+function mergeTime(order: WorkOrder) {
+  const explicit = Date.parse(order.mergedAt ?? '')
+  if (validMergeTime(explicit)) return explicit
+  for (let i = (order.history?.length ?? 0) - 1; i >= 0; i--) {
+    const step = order.history[i]
+    if (step.stage !== 'merged') continue
+    const time = Date.parse(step.at)
+    if (validMergeTime(time)) return time
+  }
+  const updated = Date.parse(order.updatedAt)
+  return validMergeTime(updated) ? updated : NaN
+}
+
+// Keep the CLI and status bar on the compact stats() contract.
+export function snapshotStats(orders: WorkOrder[], now = Date.now()) {
+  const visible = orders.filter(o => o.pendingAction !== 'create')
+  const today = dayNumber(new Date(now))
+  const merges: { day: number; hour: number }[] = []
+  let first = today
+  for (const order of visible) {
+    if (order.cancelledAt || order.stage !== 'merged') continue
+    const time = mergeTime(order)
+    // stats.merged counts statuses. Window totals count only dated merges in their buckets.
+    if (!validMergeTime(time) || time > now) continue
+    const date = new Date(time)
+    const day = dayNumber(date)
+    first = Math.min(first, day)
+    merges.push({ day, hour: date.getHours() })
+  }
+
+  function calendar(days: number, size: number) {
+    const start = today - days + 1
+    const buckets = Array.from({ length: Math.ceil(days / size) }, (_, i) => {
+      const from = start + i * size
+      const to = Math.min(today, from + size - 1)
+      const label = from === to ? dayLabel(from) : dayLabel(from) + ' – ' + dayLabel(to)
+      return { label, count: 0 }
+    })
+    let total = 0
+    for (const { day } of merges) {
+      if (day < start) continue
+      buckets[Math.floor((day - start) / size)].count++
+      total++
+    }
+    return { total, buckets }
+  }
+
+  const hour = (n: number) => String(n).padStart(2, '0')
+  const buckets = Array.from({ length: 6 }, (_, i) => ({
+    label: hour(i * 4) + '–' + hour(i * 4 + 4), count: 0
+  }))
+  let total = 0
+  for (const merge of merges) {
+    if (merge.day !== today) continue
+    buckets[Math.floor(merge.hour / 4)].count++
+    total++
+  }
+  const span = today - first + 1
+  // Twelve weeks for short histories. Widen all twelve intervals together
+  // for longer histories so the oldest merge stays in the all-time total.
+  const size = Math.max(7, Math.ceil(span / 12))
+  const mergeWindows: MergeWindows = {
+    today: { total, buckets },
+    '7d': calendar(7, 1),
+    '30d': calendar(30, 1),
+    all: calendar(12 * size, size)
+  }
+  const week = mergeWindows['7d']
+  return {
+    ...stats(visible), mergeWindows, merged7d: week.total,
+    daily: week.buckets.map(({ label, count }) => ({ date: label, count }))
+  }
+}

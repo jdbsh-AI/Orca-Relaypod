@@ -1,0 +1,74 @@
+{
+  "manifestVersion": 2,
+  "id": "relaypod",
+  "name": "Relaypod",
+  "version": "1.0.0",
+  "description": "Five-role AI software factory sidebar for Orca: track planning, isolated Worktree development, cross-model blind review, acceptance and paired remote Bot orchestration (EN / ZH / JA).",
+  "author": { "name": "jdbsh-AI", "url": "https://github.com/jdbsh-AI" },
+  "repository": "https://github.com/jdbsh-AI/Orca-Relaypod",
+  "homepage": "https://github.com/jdbsh-AI/Orca-Relaypod#readme",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Relaypod for Orca: multi-role AI software factory sidebar combining Noodle scheduling concepts with Orca Bots and Worktrees"
+  },
+  "screenshots": [
+    {
+      "path": "assets/screenshot-map-dark.png",
+      "alt": "Dark Map with five role cards, a dispatch hub and a merge heatmap",
+      "caption": "Follow a task from planning through acceptance in Map."
+    },
+    {
+      "path": "assets/screenshot-map-light.png",
+      "alt": "Light Map showing role assignments and the seven-day merge heatmap",
+      "caption": "Check workload and switch between four merge windows."
+    },
+    {
+      "path": "assets/screenshot-loop.png",
+      "alt": "Loop showing a paused order and a high-risk approval in Needs you",
+      "caption": "Review a rejection, request rework or approve a candidate."
+    }
+  ],
+  "license": "MIT",
+  "engines": { "orca": ">=1.4.291" },
+  "pluginApi": 1,
+  "execution": "trusted-worker",
+  "main": "worker.ts",
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "agent:read" },
+    { "kind": "storage:own" },
+    { "kind": "settings:own" },
+    { "kind": "secrets:own" },
+    { "kind": "notifications:show" }
+  ],
+  "contributes": {
+    "panels": [{
+      "id": "factory-board",
+      "title": "Relaypod",
+      "ui": "html",
+      "entry": "panel/index.html",
+      "whenHidden": "keep",
+      "icon": {
+        "path": "M5 12A7 7 0 0 1 17.8 8.2M15 8.5H18.5V5M19 12A7 7 0 0 1 6.2 15.8M9 15.5H5.5V19M12 10.5A1.5 1.5 0 1 0 12 13.5A1.5 1.5 0 1 0 12 10.5",
+        "viewBox": "0 0 24 24",
+        "mode": "stroke"
+      }
+    }],
+    "statusBarItems": [{
+      "id": "factory-status", "icon": "refresh", "text": "Relaypod",
+      "tooltip": "Open the Relaypod board", "command": "factory.open"
+    }],
+    "commands": [
+      { "id": "factory.open", "title": "Relaypod · Open board" },
+      { "id": "factory.refresh", "title": "Relaypod · Refresh model catalog" },
+      { "id": "factory.create", "title": "Relaypod · Create task" }
+    ],
+    "events": [{ "on": "agent.status.changed" }, { "on": "workspace.changed" }],
+    "settings": [{
+      "key": "stateFile", "type": "string", "default": "", "title": "Relaypod task store path",
+      "description": "Absolute path to a local JSON task store. Leave blank to use RELAYPOD_STATE_FILE, ORCA_FACTORY_STATE_FILE or ~/.relaypod/state.json, in that order."
+    }]
+  }
+}

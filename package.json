@@ -1,0 +1,18 @@
+{
+  "name": "relaypod",
+  "description": "Relaypod brings team handoffs, independent review and delivery tracking to the Orca sidebar.",
+  "version": "1.0.0",
+  "private": true,
+  "repository": "https://github.com/jdbsh-AI/Orca-Relaypod",
+  "homepage": "https://github.com/jdbsh-AI/Orca-Relaypod#readme",
+  "license": "MIT",
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "plugin:validate": "orca plugin validate . --json",
+    "plugin:check": "orca plugin check . --json",
+    "plugin:test": "orca plugin test . --json",
+    "ctl": "node src/cli/factory-ctl.mjs"
+  }
+}
