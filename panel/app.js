@@ -232,14 +232,6 @@ function toast(message, error = false) {
     error ? 5400 : 2800
   )
 }
-const switcher = (key, values) =>
-  `<div class="switch">${Object.entries(values)
-    .map(
-      ([value, title]) =>
-        `<button ${observing() ? 'disabled' : ''} data-action="switch" data-key="${key}" data-value="${value}" aria-pressed="${state.config[key] === value}">${title}</button>`
-    )
-    .join('')}</div>`
-
 function focusGuide() {
   const bot = state.focusedBot
   const name = bot.name
@@ -265,38 +257,99 @@ function focusGuide() {
   </section>`
 }
 
+const views = { map: 'Map', loop: 'Loop', config: 'Config' }
+const switches = {
+  mode: { 'semi-auto': 'semi', auto: 'auto' },
+  mergePolicy: { 'manual-pr': 'manual', 'auto-merge-after-review': 'autoMerge' }
+}
+let topbar
+function mountHeader() {
+  const root = $('header')
+  root.innerHTML = `<div class="brand row">${brandLogo}<h1 class="grow">Relaypod</h1>
+    <button class="amber tint" data-action="clear" data-part="demo"></button>
+    <small class="amber" data-part="incomplete"></small>
+    <button class="ghost" data-action="refresh" data-part="refresh">${icon('refresh', 17)}</button></div>
+    <div data-part="board">
+      <small class="ellipsis blue" data-part="remote"></small>
+      <div class="metrics">
+        <button class="tint green" data-action="jump" data-value="building"><i class="lamp" data-part="lamp"></i><span data-part="running"></span> <b data-part="runningCount"></b></button>
+        <button class="tint amber" data-action="jump" data-value="needs-you"><span data-part="needs"></span> <b data-part="needsCount"></b></button>
+        <button class="tint orange" data-action="jump" data-value="merged"><span data-part="merged"></span> <b data-part="mergedCount"></b></button>
+      </div>
+      <div class="modes">${Object.entries(switches).map(([key, values]) =>
+        `<div class="switch">${Object.entries(values).map(([value, label]) =>
+          `<button data-action="switch" data-key="${key}" data-value="${value}" data-part="${label}"></button>`
+        ).join('')}</div>`
+      ).join('')}</div>
+    </div>
+    <div class="focus-notice amber tint" role="status" data-part="notice">
+      <strong data-part="target"></strong><button class="ghost" data-action="returnGuide" data-part="back"></button>
+    </div>
+    <nav data-part="nav">${Object.entries(views).map(([key, en]) =>
+      `<button data-action="tab" data-value="${key}" data-part="${key}">${icon(key, 14)}<span data-part="${key}Label"></span><small data-part="${key}En">${en}</small></button>`
+    ).join('')}</nav>`
+  return Object.fromEntries([...root.querySelectorAll('[data-part]')].map(el => [el.dataset.part, el]))
+}
+
 function header() {
+  // Keep pointer targets alive across snapshots, even between pointerdown and pointerup.
+  topbar ??= mountHeader()
+  const h = topbar
+  const text = (node, value) => {
+    if (node.textContent !== String(value)) node.textContent = value
+  }
+  h.demo.hidden = !state.demo
+  h.demo.title = tr('exitDemo')
+  text(h.demo, state.demo ? tr('demoChip') : '')
+  h.incomplete.hidden = isolated() || !state.config.attachedBot || !state.liveBotWork?.stale
+  text(h.incomplete, tr('incomplete'))
+  h.refresh.title = tr('refreshBoard')
+  h.refresh.setAttribute('aria-label', h.refresh.title)
+
+  const notice = !!unattachedFocus() && focusView !== 'guide'
+  const board = !isolated()
+  // Detach isolated controls without discarding the nodes or changing their order.
+  const root = $('header')
+  if (board !== h.nav.isConnected) {
+    if (board) {
+      root.insertBefore(h.board, h.notice.isConnected ? h.notice : null)
+      root.append(h.nav)
+    } else {
+      h.board.remove()
+      h.nav.remove()
+    }
+  }
+  if (notice !== h.notice.isConnected) {
+    if (notice) root.insertBefore(h.notice, board ? h.nav : null)
+    else h.notice.remove()
+  }
+  if (notice) {
+    h.target.hidden = focusView !== 'preview'
+    text(h.target, h.target.hidden ? '' : tr('previewTarget', { name: attachedName() }))
+    text(h.back, tr('returnGuide', { name: state.focusedBot.name }))
+  }
+  if (!board) return
+  h.remote.hidden = !remoteBoard()
+  text(h.remote, remoteBoard() ? `${tr('remote')} · ${state.config.attachedBot.environment} · ${attachedName()}` : '')
   const { running, needsYou, merged } = state.stats
-  const notice =
-    unattachedFocus() && focusView !== 'guide'
-      ? `<div class="focus-notice amber tint" role="status">
-        ${focusView === 'preview' ? `<strong>${html('previewTarget', { name: attachedName() })}</strong>` : ''}
-        <button class="ghost" data-action="returnGuide">${html('returnGuide', { name: state.focusedBot.name })}</button></div>`
-      : ''
-  const brand = `<div class="brand row">${brandLogo}<h1 class="grow">Relaypod</h1>
-    ${state.demo ? `<button class="amber tint" data-action="clear" title="${tr('exitDemo')}">${tr('demoChip')}</button>` : ''}
-    ${!isolated() && state.config.attachedBot && state.liveBotWork?.stale ? `<small class="amber">${tr('incomplete')}</small>` : ''}
-    <button class="ghost" data-action="refresh" aria-label="${tr('refreshBoard')}" title="${tr('refreshBoard')}">${icon('refresh', 17)}</button></div>`
-  $('header').innerHTML = isolated()
-    ? brand + notice
-    : `${brand}
-    ${remoteBoard() ? `<small class="ellipsis blue">${tr('remote')} · ${escapeText(state.config.attachedBot.environment)} · ${escapeText(attachedName())}</small>` : ''}
-    <div class="metrics">
-    <button class="tint green" data-action="jump" data-value="building"><i class="lamp ${running ? 'active' : ''}"></i>${tr('running')} <b>${running}</b></button>
-    <button class="tint amber" data-action="jump" data-value="needs-you">${tr('needs')} <b>${needsYou}</b></button>
-    <button class="tint orange" data-action="jump" data-value="merged">${tr('merged')} <b>${merged}</b></button></div>
-    <div class="modes">${switcher('mode', { 'semi-auto': tr('semi'), auto: tr('auto') })}${switcher('mergePolicy', { 'manual-pr': tr('manual'), 'auto-merge-after-review': tr('autoMerge') })}</div>
-    ${notice}
-    <nav aria-label="${tr('views')}">${[
-      ['map', tr('map'), 'Map'],
-      ['loop', tr('loop'), 'Loop'],
-      ['config', tr('config'), 'Config']
-    ]
-      .map(
-        ([key, label, en]) =>
-          `<button data-action="tab" data-value="${key}" aria-current="${tab === key}">${icon(key, 14)}${label}${locale === 'zh' ? `<small>${en}</small>` : ''}</button>`
-      )
-      .join('')}</nav>`
+  h.lamp.classList.toggle('active', !!running)
+  for (const [label, count] of Object.entries({ running, needs: needsYou, merged })) {
+    text(h[label], tr(label))
+    text(h[label + 'Count'], count)
+  }
+  for (const [key, values] of Object.entries(switches)) {
+    for (const [value, label] of Object.entries(values)) {
+      text(h[label], tr(label))
+      h[label].disabled = observing()
+      h[label].setAttribute('aria-pressed', String(state.config[key] === value))
+    }
+  }
+  h.nav.setAttribute('aria-label', tr('views'))
+  for (const key of Object.keys(views)) {
+    h[key].setAttribute('aria-current', String(tab === key))
+    text(h[key + 'Label'], tr(key))
+    h[key + 'En'].hidden = locale !== 'zh'
+  }
 }
 function effort(config, level) {
   const v = config.effortMap[level]
@@ -348,6 +401,11 @@ function roleActivity(role) {
         : effort(cfg, graded(role) ? (active?.difficulty ?? 'medium') : 'medium')
   return { role, title, color, cfg, engaged, text, depth }
 }
+let steering = null
+function steerable(t) {
+  return t.kind === 'worker' && t.state === 'working' &&
+    (state.demo || (!observing() && !state.liveBotWork?.stale && /^ctx_[a-zA-Z0-9_-]+$/.test(t.dispatchId)))
+}
 function threadList(role, open) {
   const threads = state.roleThreads?.[role] ?? []
   const labels = { working: tr('working'), waiting: tr('waiting'), blocked: tr('blocked'), done: tr('done') }
@@ -357,10 +415,19 @@ function threadList(role, open) {
         .filter(Boolean)
         .map((v) => `<span class="pill ellipsis" title="${escapeText(v)}">${escapeText(v)}</span>`)
         .join('')
-      return `<button class="thread" data-action="focus" data-value="${role}" data-id="${i}" title="${escapeText(t.title)}">
+      const thread = `<button class="thread" data-action="focus" data-value="${role}" data-id="${i}" title="${escapeText(t.title)}">
       <span class="row"><i class="lamp ${t.state === 'working' ? 'active' : ''}"></i>
       <span class="grow ellipsis">${escapeText(t.title)}</span><small>${Object.hasOwn(labels, t.state) ? labels[t.state] : tr('working')}</small>${icon('arrow', 12)}</span>
       <span class="thread-tags">${tags}</span></button>`
+      if (!steerable(t)) return thread
+      const expanded = !!steering && steering.id === t.dispatchId
+      const title = html(state.demo ? 'steerDemo' : 'steerHint')
+      return `<div class="steerable">${thread}
+        <button class="steer small blue" data-action="steer" data-id="${escapeText(t.dispatchId)}"
+          title="${title}" aria-expanded="${expanded}" ${state.demo ? 'disabled' : ''}>${tr('steer')}</button></div>
+        ${expanded ? `<div class="row steer-editor"><input name="steer" maxlength="1000" autocomplete="off"
+          placeholder="${title}" aria-label="${title}" value="${escapeText(steering.message)}">
+          <button class="primary" data-action="sendSteer">${tr('steerSend')}</button></div>` : ''}`
     })
     .join('')
   return `<div class="threads" id="threads-${role}" ${open ? '' : 'inert'}><div>
@@ -541,6 +608,7 @@ function mapView() {
     <div class="grow"><h2>${tr('hub')}</h2>
     <button class="jump amber" data-action="jump" data-value="needs-you">${html('needsCount', { count: state.stats.needsYou })} ${icon('right', 12)}</button></div>
     <button class="tint ${mismatch ? 'amber' : 'green'}" data-action="wake" title="${html('wake', { target })}" ${state.demo || observing() ? 'disabled' : ''}>${icon('wake', 13)}<span class="ellipsis">${html('wake', { target: mismatch ? target : 'Bot' })}</span></button></section>
+    ${state.concurrency ? `<small class="quota">${html('quota', state.concurrency)}</small>` : ''}
     <div class="tree">${rows.map((row, i) => roleRow(row, i, lastActive)).join('')}</div>
     <div class="overview stack">
     ${!state.orders.some((o) => !o.cancelledAt) && !observing() ? `<div class="double"><button class="primary" data-action="new">＋ ${tr('new')}</button><button data-action="demo">${tr('loadDemo')}</button></div>` : ''}
@@ -554,7 +622,7 @@ function decision(o) {
   const e = escapeText
   const card = o.needsYouCard
   const rounds = Number(o.consecutiveRejects)
-  const reason = o.circuitBroken
+  const reason = o.resumeStage ? tr('needs') : o.circuitBroken
     ? tr('breaker', { rounds }) + (o.highRisk ? ' · ' + tr('risk') : '')
     : o.highRisk
       ? tr('riskGate')
@@ -656,10 +724,25 @@ function botTicket(task) {
     <small class="grow ellipsis">${task.waiting ? tr('waiting') : escapeText(task.agent || '')}</small>
     <span class="pill blue">${tr('live')}</span></div></article>`
 }
+function anomaliesCard() {
+  if (!state.anomalies?.length || state.demo || remoteBoard()) return ''
+  const rows = state.anomalies.map(({ orderId, kind }) => {
+    const order = state.orders.find(o => o.id === orderId)
+    if (!order || !['missing_worktree', 'stale_dispatch'].includes(kind)) return ''
+    const actions = [['needs-you', 'freezeOrder'], ['planned', 'resetOrder']].map(([action, label]) =>
+      `<button class="small" data-action="reconcile" data-key="${escapeText(kind)}"
+        data-id="${escapeText(orderId)}" data-value="${action}" ${observing() ? 'disabled' : ''}>${html(label)}</button>`
+    ).join('')
+    return `<div class="stack"><strong>${escapeText(order.title)}</strong>
+      <small>${html(kind)}</small><div class="row">${actions}</div></div>`
+  }).join('')
+  return rows ? `<section class="card stack anomalies"><h3 class="amber">${html('reconcileTitle')}</h3>
+    ${rows}<small>${html('resetHint')}</small></section>` : ''
+}
 function loopView() {
   return (
     `<div class="row between"><h2>${tr('pipeline')}</h2><button class="primary" ${observing() ? 'disabled' : ''} data-action="new">${icon('plus')}${tr('new')}</button></div>` +
-    Object.entries(lanes)
+    anomaliesCard() + Object.entries(lanes)
       .map(([key, [title, en, color, symbol]]) => {
         const orders = state.orders.filter((o) => !o.cancelledAt && o.stage === key)
         const live = state.native.filter((t) => t.stage === key)
@@ -930,9 +1013,12 @@ function configView() {
       ${select(tr('dispatchMode'), 'mode', { 'semi-auto': tr('step'), auto: tr('continuous') }, draft.mode)}
       ${select(tr('merge'), 'mergePolicy', { 'manual-pr': tr('manualPolicy'), 'auto-merge-after-review': tr('autoPolicy') }, draft.mergePolicy)}
       <label>${tr('limit')}<input name="maxReviewRounds" type="number" required min="1" max="10" value="${draft.maxReviewRounds}"></label>
-      <small>${tr('riskHint')}</small></section>
+      <small>${tr('riskHint')}</small>
+      <label class="policy-limit">${html('maxConcurrency')}<input name="maxConcurrency" type="number" required min="1" max="6" value="${escapeText(draft.maxConcurrency)}"></label>
+      <label class="policy-limit">${html('maxAutoRetries')}<input name="maxAutoRetries" type="number" required min="0" max="3" value="${escapeText(draft.maxAutoRetries)}"></label>
+      <small>${html('costHint')}</small></section>
     <div class="row between"><h2>${tr('roles')}</h2><button type="button" data-action="models" class="ghost">${icon('refresh')}${tr('models')}</button></div>
-    ${stale ? `<small class="amber">${tr('stale')}</small>` : ''}
+    <small id="catalog-status" class="amber" ${stale ? '' : 'hidden'}>${tr('stale')}</small>
     ${Object.keys(roles)
       .map((role) => `<section class="card stack" data-role="${role}">${roleFields(role)}</section>`)
       .join('')}
@@ -960,6 +1046,11 @@ function render() {
   const editing = active?.name === 'note' && tab === 'loop' && decisionNotes.has(active.dataset.id)
   panel.innerHTML = tab === 'map' ? mapView() : tab === 'loop' ? loopView() : configView()
   if (active?.dataset?.action === 'mergeRange') $('.trend')?.focus({ preventScroll: true })
+  if (active?.name === 'steer' && steering) {
+    const input = $('[name=steer]')
+    input?.focus({ preventScroll: true })
+    input?.setSelectionRange(active.selectionStart, active.selectionEnd)
+  }
   if (editing) {
     const input = [...panel.querySelectorAll('[name=note]')].find((el) => el.dataset.id === active.dataset.id)
     input?.focus({ preventScroll: true })
@@ -979,10 +1070,42 @@ function navigate(view, anchor) {
   }
 }
 
+let modelRequest
 async function fetchModels(force = false) {
-  const data = await rpc('models', { refresh: force })
-  catalog = data.models
-  stale = data.stale
+  if (modelRequest && !force) return
+  const token = Symbol()
+  modelRequest = token
+  let data
+  try {
+    data = await rpc('models', { refresh: force })
+    if (token !== modelRequest) return
+    catalog = data.models
+    stale = data.stale
+  } catch {
+    if (token !== modelRequest) return
+    stale = true
+  }
+  modelRequest = null
+  if (tab !== 'config' || isolated()) return
+  const status = $('#catalog-status')
+  if (status) status.hidden = !stale
+  if (stale || force) toast(tr(stale ? 'catalogError' : 'catalogDone'))
+  if (!data || !draft) return
+  const active = document.activeElement
+  const scroll = window.scrollY
+  for (const section of panel.querySelectorAll('[data-role]')) {
+    const role = section.dataset.role
+    if (role === 'scheduler') continue
+    const name = section.contains(active) && active.name
+    section.innerHTML = roleFields(role)
+    if (name) section.querySelector('[name=' + name + ']')?.focus({ preventScroll: true })
+  }
+  if (window.scrollY !== scroll) window.scrollTo(0, scroll)
+}
+
+function openConfig(anchor) {
+  navigate('config', anchor)
+  if (!catalog.length || stale) void fetchModels()
 }
 
 // Bot Items can change without a workspace event. Poll data only while visible,
@@ -1048,13 +1171,12 @@ async function refresh(force = false, refreshGithub = false) {
     if (switched || !order?.needsYouCard || order.candidateSha !== draft.sha || observing())
       decisionNotes.delete(id)
   }
+  if (steering && (switched || !Object.values(state.roleThreads ?? {}).flat()
+    .some(t => t.dispatchId === steering.id && steerable(t)))) steering = null
   if (switched) {
     catalog = []
     stale = false
-    if (tab === 'config' && !focusChanged && !unattachedFocus()) {
-      await fetchModels()
-      if (token !== refreshId) return
-    }
+    modelRequest = null
     if (focusChanged || unattachedFocus()) {
       tab = 'map'
       window.scrollTo(0, 0)
@@ -1078,6 +1200,7 @@ async function refresh(force = false, refreshGithub = false) {
       render()
     }
   } else render()
+  if (switched && tab === 'config' && !isolated()) void fetchModels()
   if (result.create && !isolated() && !dialog.open && !observing()) orderDialog()
 }
 const eventId = () => Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-')
@@ -1185,6 +1308,10 @@ async function chooseBot(id, jump = false) {
 
 panel.addEventListener('input', (e) => {
   const field = e.target
+  if (field.name === 'steer' && steering) {
+    steering.message = field.value
+    return
+  }
   if (field.name === 'note') {
     const order = state.orders.find((o) => o.id === field.dataset.id)
     if (order?.needsYouCard && !observing())
@@ -1263,24 +1390,113 @@ panel.addEventListener('submit', (e) => {
   })
 })
 
+async function sendInstruction() {
+  const draft = steering
+  if (!draft || !draft.message.trim() || state.demo || observing()) return
+  const result = await rpc('worker.steer', {
+    dispatchId: draft.id, message: draft.message.trim(),
+    ...(remoteBoard() && { environment: state.config.attachedBot.environment })
+  })
+  if (!result?.ok) throw new Error(tr('failed'))
+  if (steering === draft) {
+    steering = null
+    render()
+    toast(tr('steerSent'))
+  }
+}
+panel.addEventListener('keydown', (e) => {
+  if (e.target.name !== 'steer' || e.isComposing || !['Enter', 'Escape'].includes(e.key)) return
+  e.stopPropagation()
+  e.preventDefault()
+  if (e.key === 'Enter') run(sendInstruction)
+  else {
+    steering = null
+    render()
+  }
+})
 document.addEventListener('click', (e) => {
   const button = e.target.closest('button[data-action]')
   if (!button) return
   const { action, value, key, id } = button.dataset
+  if (action === 'steer' || action === 'sendSteer') e.stopPropagation()
+  // Navigation and local controls must remain usable during writes.
+  switch (action) {
+    case 'steer':
+      if (state.demo) return toast(tr('steerDemo'))
+      if (observing()) return
+      steering = steering?.id === id ? null : { id, message: '' }
+      render()
+      $('[name=steer]')?.focus({ preventScroll: true })
+      return
+    case 'mergeRange':
+      mergeRangeIndex = (mergeRangeIndex + 1) % mergeRanges.length
+      render()
+      return
+    case 'threads': {
+      const open = !openRoles.has(value)
+      if (open) openRoles.add(value)
+      else openRoles.delete(value)
+      button.setAttribute('aria-expanded', String(open))
+      $('#threads-' + value).inert = !open
+      return
+    }
+    case 'preview':
+      if (!unattachedFocus() || !state.config.attachedBot) return
+      focusView = 'preview'
+      selection = state.config.attachedBot.botId
+      navigate('map')
+      void refresh().catch(err => toast(err.message, true))
+      return
+    case 'returnGuide':
+      if (!unattachedFocus()) return
+      focusView = 'guide'
+      selection = null
+      statusRequest++
+      draft = githubDraft = null
+      dirty = false
+      navigate('map')
+      void refresh().catch(err => toast(err.message, true))
+      return
+    case 'tab':
+      if (value === 'config') openConfig()
+      else navigate(value)
+      return
+    case 'role':
+      openConfig(value === 'scheduler' ? '#bot' : '[data-role=' + value + ']')
+      return
+    case 'jump':
+      expanded.add(value)
+      navigate('loop', '#' + value)
+      return
+    case 'models':
+      void fetchModels(true)
+      return
+    case 'new':
+      orderDialog()
+      return
+    case 'close':
+      dialog.close()
+      return
+    case 'keep':
+      button.closest('.cancel-check').hidden = true
+      return
+    case 'preset':
+      if (isolated() && focusView === 'guide') guidePreset = value
+      selectPreset(value)
+      return
+  }
   run(async () => {
     switch (action) {
-      case 'mergeRange':
-        mergeRangeIndex = (mergeRangeIndex + 1) % mergeRanges.length
-        render()
+      case 'sendSteer':
+        return sendInstruction()
+      case 'reconcile':
+        if (state.demo || observing() || remoteBoard()) return
+        await rpc('order.reconcile', { id, kind: key, action: value, expectedRevision: state.revision,
+          sourceFile: state.stateFile })
+        expanded.add(value)
+        await refresh(true)
+        toast(tr('recorded'))
         break
-      case 'threads': {
-        const open = !openRoles.has(value)
-        if (open) openRoles.add(value)
-        else openRoles.delete(value)
-        button.setAttribute('aria-expanded', String(open))
-        $('#threads-' + value).inert = !open
-        break
-      }
       case 'focus': {
         if (state.demo) return toast(tr('demoFocus'))
         const thread = state.roleThreads?.[value]?.[id]
@@ -1303,23 +1519,6 @@ document.addEventListener('click', (e) => {
         toast(opened)
         break
       }
-      case 'preview':
-        if (!unattachedFocus() || !state.config.attachedBot) return
-        focusView = 'preview'
-        selection = state.config.attachedBot.botId
-        navigate('map')
-        await refresh(true)
-        break
-      case 'returnGuide':
-        if (!unattachedFocus()) return
-        focusView = 'guide'
-        selection = null
-        statusRequest++
-        draft = githubDraft = null
-        dirty = false
-        navigate('map')
-        await refresh(true)
-        break
       case 'chooseBot': {
         const id = state.focusedBot?.id
         if (!unattachedFocus() || state.focusedBot.id !== id) return
@@ -1327,28 +1526,11 @@ document.addEventListener('click', (e) => {
         await chooseBot(id, true)
         break
       }
-      case 'tab':
-      case 'role':
-        if (value === 'config' || action === 'role') {
-          await fetchModels()
-          const anchor = value === 'scheduler' ? '#bot' : '[data-role=' + value + ']'
-          navigate('config', action === 'role' ? anchor : null)
-        } else navigate(value)
-        break
-      case 'jump':
-        expanded.add(value)
-        navigate('loop', '#' + value)
-        break
       case 'refresh':
         dirty = false
         githubDraft = null
         draft = null
         await refresh(true, true)
-        break
-      case 'models':
-        await fetchModels(true)
-        render()
-        toast(stale ? tr('catalogError') : tr('catalogDone'))
         break
       case 'switch':
         if (dirty) throw new Error(tr('dirty'))
@@ -1362,15 +1544,6 @@ document.addEventListener('click', (e) => {
         await rpc(action === 'demo' ? 'demo.load' : 'demo.clear')
         await refresh(true)
         navigate('map')
-        break
-      case 'new':
-        orderDialog()
-        break
-      case 'close':
-        dialog.close()
-        break
-      case 'keep':
-        button.closest('.cancel-check').hidden = true
         break
       case 'confirmCancel':
       case 'resolve': {
@@ -1439,10 +1612,6 @@ document.addEventListener('click', (e) => {
         await refresh(true, true)
         break
       }
-      case 'preset':
-        if (isolated() && focusView === 'guide') guidePreset = value
-        selectPreset(value)
-        break
       case 'bootstrap': {
         if (dirty || githubDraft) throw new Error(tr('dirty'))
         const direct = isolated() && focusView === 'guide'
@@ -1480,11 +1649,7 @@ document.addEventListener('click', (e) => {
         }
         if (isolated() || state.config.attachedBot?.botId !== botId) break
         if (result.nextStep === 'paste_webhook_url') {
-          if (tab !== 'config') {
-            await fetchModels()
-            if (isolated() || state.config.attachedBot?.botId !== botId) break
-            navigate('config')
-          }
+          if (tab !== 'config') openConfig()
           $('#webhook').scrollIntoView({ block: 'center' })
           $('#url').focus({ preventScroll: true })
           toast(tr('syncHook'))
@@ -1523,7 +1688,7 @@ document.addEventListener('click', (e) => {
       }
       case 'saveHook':
         await rpc('webhook.save', { ...context(), url: $('#url').value.trim() })
-        $('#url').value = ''
+        if ($('#url')) $('#url').value = ''
         await refresh(true)
         toast(tr('urlSaved'))
         break
@@ -1532,9 +1697,9 @@ document.addEventListener('click', (e) => {
         if (!state.webhookConfigured) {
           selection = null
           statusRequest++
-          await fetchModels()
           await refresh(true)
-          navigate('config', '#webhook')
+          if (isolated()) return
+          openConfig('#webhook')
           $('#url').focus()
           toast(tr('hookFirst'))
           return
@@ -1578,8 +1743,12 @@ function scheduleRefresh(data) {
     // Its final forced snapshot must win so the URL field targets the new Bot.
     if (applying) return
     try {
-      if (data?.models) await fetchModels()
-      await refresh(!!data?.models)
+      if (data?.models) {
+        // The Worker has already refreshed its cache.
+        modelRequest = null
+        void fetchModels()
+      }
+      await refresh()
     } catch (err) {
       toast(err.message, true)
     }

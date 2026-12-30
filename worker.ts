@@ -5,6 +5,9 @@ import { existsSync, watchFile, unwatchFile } from 'node:fs'
 import type { HostResult } from 'orca/host'
 import {
   botGuide,
+  activeDispatches,
+  steerText,
+  sendSteer,
   withLocation,
   validEnvironment,
   botFolder,
@@ -43,6 +46,7 @@ import { check, configure, defaultEfforts, field, parseModels } from './src/core
 import type { ConfigPatch } from './src/core/effort-router.ts'
 import {
   activeOrder,
+  executionDispatch,
   defaultNeedsYouCard,
   adoptWorktreeOrder,
   changeConfig,
@@ -63,6 +67,8 @@ import type {
 } from './src/core/types.ts'
 import {
   botStatePath,
+  concurrency,
+  reconcileDiagnostics,
   defaultStatePath,
   readState,
   safeBotId,
@@ -378,10 +384,10 @@ export function roleThreads(
   }
   // Join projected orders with live dispatches. A ledger entry alone never proves liveness.
   const dispatched = new Map<string, (typeof orders)[number]>()
-  for (const order of orders) {
+  for (const [index, order] of orders.entries()) {
     if (order.cancelledAt || order.approvedSha) continue
     if (
-      (order.stage === 'building' || (bot?.environment && ['planned', 'proving'].includes(order.stage))) &&
+      (executionDispatch(state.orders[index]) || (bot?.environment && order.stage === 'planned')) &&
       validDispatch(order.dispatchId)
     )
       dispatched.set(order.dispatchId, order)
@@ -428,9 +434,9 @@ export function roleThreads(
         order
           ? order.stage === 'planned'
             ? 'planner'
-            : order.remoteStage === 'verifying'
+            : order.remoteStage === 'verifying' || (order.stage === 'proving' && order.reviewedSha)
               ? 'acceptance'
-              : order.remoteStage === 'reviewing'
+              : order.remoteStage === 'reviewing' || order.stage === 'proving'
                 ? 'reviewer'
                 : 'developer'
           : inferRole(title, agent),
@@ -747,6 +753,16 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
     }
     return inspectBotBootstrap(botId, local, configured, home, repoPath, refresh, locale)
   }
+  async function diagnostics(
+    state: FactoryState, spaces: HostResult<'workspace.list'> | null, runtime: BotRuntime | null
+  ) {
+    // Remote Items are projections, not revision-locked local orders.
+    if (demo || state.config.attachedBot?.environment) return []
+    const workers = runtime ? (runtime.stale ? null : runtime.workers)
+      : !state.config.attachedBot && state.orders.some(executionDispatch)
+        ? await activeDispatches(deps.queryCli).catch(() => null) : null
+    return reconcileDiagnostics(state, workers, spaces && !spaces.truncated ? spaces.workspaces : null)
+  }
   async function snapshot(input: Input): Promise<unknown> {
     const [selection, agents] = await Promise.all([
       syncFocus({ snapshot: true, refresh: input.refreshGithub === true }),
@@ -845,6 +861,8 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
       await updateBar(remoteCounts.counts)
       if (source !== file || activeDemo !== demo || focus !== focusRevision) return snapshot(input)
     }
+    const anomalies = await diagnostics(state, spaces, runtime)
+    if (source !== file || activeDemo !== demo || focus !== focusRevision) return snapshot(input)
     const { workspaces, orders } = associate(
       state,
       demo ? demoSpaces : env ? (live?.spaces ?? []) : (spaces?.workspaces ?? []),
@@ -862,6 +880,8 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
       demo: !!demo,
       create,
       stats: snapshotStats(state.orders),
+      anomalies,
+      concurrency: concurrency(state, runtime?.stale ? [] : runtime?.workers),
       liveBotWork: env
         ? { items: [], workers: [], stale: runtime?.stale }
         : runtime
@@ -1496,6 +1516,54 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
       eventId: input.eventId
     } as FactoryEvent)
   )
+  handle('worker.steer', async (input) => {
+    check(!demo && !input.demoMode, '演示期间禁止写入真实数据')
+    writable()
+    const { dispatchId } = input
+    check(validDispatch(dispatchId) && Object.keys(input).every(k =>
+      ['dispatchId', 'message', 'environment', 'demoMode', 'demo'].includes(k)), '纠偏指令无效')
+    const message = steerText(input.message)
+    const source = file
+    const state = current()
+    const bot = state.config.attachedBot
+    check(bot, '无法确认 Worker 正在运行')
+    const directory = await bots(true)
+    const target = directoryBot(bot.botId, directory)
+    const env = bot.environment ?? null
+    check(target && target.environment === env && target.name === bot.name &&
+      (!env || (validEnvironment(env) && input.environment === env)), '无法确认 Worker 正在运行')
+    const runtime = env ? (await verifiedRemote(bot, directory).read(true)).runtime
+      : await deps.loadBotRuntime(target.name, target.id, true)
+    check(!runtime.stale && runtime.workers.some(w => w.dispatchId === dispatchId &&
+      ['working', 'running', 'active'].includes(w.state)), '无法确认 Worker 正在运行')
+    check(!demo && source === file && current().revision === state.revision &&
+      current().config.attachedBot?.botId === bot.botId, '看板已切换，请刷新后重试')
+    return sendSteer(dispatchId, message, env, deps.queryCli)
+  })
+  handle('order.reconcile', async (input) => {
+    check(!demo && !input.demoMode, '演示期间禁止写入真实数据')
+    writable()
+    const { expectedRevision, action, id, kind } = input
+    const source = file
+    const state = current()
+    const bot = state.config.attachedBot
+    check(!bot?.environment && field(id) && (kind === 'stale_dispatch' || kind === 'missing_worktree') &&
+      (action === 'planned' || action === 'needs-you'), '异常已变化，请刷新后重试')
+    check(expectedRevision === state.revision && (input.sourceFile === undefined || input.sourceFile === file),
+      '数据已切换或 revision 冲突，请刷新后重试')
+    const selection = await syncFocus({ snapshot: true, refresh: true })
+    check(selection, '工作区已切换，请刷新后确认目标')
+    const target = bot && localBot(bot, selection.directory)
+    check(!bot || target, '无法确认 Worker 正在运行')
+    const runtime = target ? await deps.loadBotRuntime(target.name, target.id, true) : null
+    const anomalies = await diagnostics(state, selection.spaces, runtime)
+    check(!demo && source === file && selection.focus === focusRevision &&
+      anomalies.some(a => a.orderId === id && a.kind === kind), '异常已变化，请刷新后重试')
+    const saved = updateState(source, expectedRevision, s =>
+      transition(s, { type: 'reconcile', id, action, kind, at: new Date().toISOString() }))
+    await publish()
+    return { ok: true, revision: saved.revision }
+  })
   handle('worker.focus', async (input) => {
     const { terminalId, dispatchId, botChatId, workspaceId } = input
     check(!demo, '演示数据不支持跳转真实线程')

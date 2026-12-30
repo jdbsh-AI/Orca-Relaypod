@@ -1,4 +1,4 @@
-# Relaypod v1.0.0 verification
+# Relaypod v1.1.0 verification
 
 The release candidate is a self-contained Orca plugin. The repository root contains the v2 manifest, MIT license, Worker, HTML panel, scheduler instructions and CLI. No build or npm install is required to run it.
 
@@ -6,17 +6,24 @@ The release candidate is a self-contained Orca plugin. The repository root conta
 
 | Check | Result |
 | --- | --- |
-| Node 24 tests | 112 passed, no failures or skips |
-| Orca test runner | 169 passed, including the 112 Node tests and 57 Worker tests |
+| Node 24 tests | 124 passed, no failures or skips |
+| Orca test runner | 184 passed, including the 124 Node tests and 60 Worker tests |
 | Orca types, validation, inspection and checks | Types generated. All three checks returned `valid: true` with no errors or reported warnings. |
 | TypeScript | Strict type checking passed with no output emitted |
-| Release entry | Root-level version `1.0.0` with no subdirectory required |
-| Browser | Chrome at 1× and 2×, light and dark, English, Simplified Chinese and Japanese, 300/320/380 CSS pixels. No horizontal overflow in the 36 combinations. Unsupported locale fallback also passed. |
+| Release entry | Root-level version `1.1.0` with no subdirectory required |
+| Browser | Chrome at 1× and 2×, light and dark, English, Simplified Chinese and Japanese, 300/320/380 CSS pixels. No horizontal overflow in the 36 combinations. The expanded Steer input, reconciliation actions and unsupported locale fallback also passed. |
 | Merge heatmap | 6 four-hour slots, 7 weekdays, 30 daily cells in 3 rows and 12 historical intervals. Click, Enter, Space, focus retention and refresh checks passed. |
 | Documentation | Local links and temporary-ledger examples checked in all three languages |
 | Packaging | Tracked release files passed the privacy keyword scan and Git whitespace checks |
 
-The browser exercises the real panel and Worker with simulated Orca services. Tests cover local and paired Bot selection, store isolation, Webhook handling, GitHub intake, decision reconciliation, exact-SHA admission, retry limits and timestamp handling. The navigation tests simulate both development and installed plugin keys. Live installation, marketplace indexing, external delivery and remote Bot execution are outside these checks.
+The browser exercises the real panel and Worker with simulated Orca services. Tests cover local and paired Bot selection, store isolation, Webhook handling, GitHub intake, decision reconciliation, exact-SHA admission, retry limits and timestamp handling. Panel tests verify that refreshes preserve all three tabs and that the first click switches views while requests are pending. The navigation tests simulate both development and installed plugin keys. Live installation, marketplace indexing, external delivery and remote Bot execution are outside these checks.
+
+## Recovery and Worker controls
+
+- A temporary schema-v1 ledger retains its original bytes on read. The CLI and Worker validate both integer limits and allow zero automatic retries. Mise counts execution slots and additional live Bot Workers without counting the same dispatch twice.
+- Tests exercise all four failure kinds, duplicate event IDs, independent per-stage budgets, manual takeover, hard stops and the existing rejection circuit breaker. Resuming a failure cannot grant delivery approval.
+- Steering tests use simulated local and paired Bot directories. They check the exact argument vector, control-character removal, stale and inactive dispatches, environment mismatch, demo isolation and the filtered receipt. Chrome exercises Enter, Escape and focus navigation.
+- Reconciliation distinguishes missing evidence from an empty inventory. Tests cover both anomaly types, previous-stage receipts, truncated lists, optimistic locking, owner decisions, reset history and removal of invalidated delivery approvals. Recovery operates on the local ledger. Paired Items retain their native version checks.
 
 ## Visual assets
 

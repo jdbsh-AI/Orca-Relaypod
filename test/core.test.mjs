@@ -899,3 +899,62 @@ test('board navigation resolves local and published plugin keys without opening 
     await assert.rejects(revealBoard(async () => ({ result: { plugins } })), /Relaypod/)
   }
 })
+
+test('reconciliation uses live dispatches and local paths without confusing prior receipts or remote work', async () => {
+  const { reconcileDiagnostics, concurrency } = await import('../src/core/store.ts')
+  const building = start(apply(auto(), 'add'), { dispatchId: 'ctx_dev', worktreeId: 'repo::/project/' })
+  const original = structuredClone(building)
+  const local = [{ id: 'alias', path: '/project', hostId: 'local' }]
+  const active = [{ dispatchId: 'ctx_dev', state: 'working' }]
+  assert.deepEqual(reconcileDiagnostics(building, active, local), [])
+  assert.deepEqual(reconcileDiagnostics(building, null, null), [])
+  assert.deepEqual(concurrency(building, [...active, ...active, { state: 'waiting' }]),
+    { limit: 2, active: 2, available: 0 })
+  for (const state of ['stopped', 'exited', 'failed']) {
+    const dead = [{ dispatchId: 'ctx_dev', state }]
+    assert.deepEqual(reconcileDiagnostics(building, dead, local), [{ orderId: 'one', kind: 'stale_dispatch' }])
+  }
+  assert.deepEqual(building, original)
+  const remote = structuredClone(building)
+  remote.orders[0].worktree = { hostId: 'ssh:other', path: '/project' }
+  assert.deepEqual(reconcileDiagnostics(remote, active, []), [])
+  const proof = apply(building, 'submit', { sha: '123abcd' })
+  proof.orders[0].dispatchId = 'ctx_dev' // Legacy developer binding after submission.
+  assert.deepEqual(reconcileDiagnostics(proof, [], local), [])
+  const reviewing = apply(proof, 'bind', { dispatchId: 'ctx_review' })
+  assert.equal(reconcileDiagnostics(reviewing, [], local)[0].kind, 'stale_dispatch')
+  const pass = apply(reviewing, 'review', { dispatchId: 'ctx_review' })
+  assert.deepEqual(reconcileDiagnostics(pass, [], local), [])
+  const verifying = apply(pass, 'bind', { dispatchId: 'ctx_verify' })
+  assert.equal(reconcileDiagnostics(verifying, [], local)[0].kind, 'stale_dispatch')
+  const accepted = apply(verifying, 'accept', { dispatchId: 'ctx_verify' })
+  assert.deepEqual(reconcileDiagnostics(accepted, [], local), [])
+  assert.deepEqual(reconcileDiagnostics(accepted, [], []), [{ orderId: 'one', kind: 'missing_worktree' }])
+  const held = apply(accepted, 'reconcile', { kind: 'missing_worktree', action: 'needs-you' })
+  assert.deepEqual(held.mergeQueue, [])
+  assert.equal(held.orders[0].approvedSha, undefined)
+  assert.equal(apply(held, 'resolve', { action: 'approve' }).orders[0].retryPath, 'A')
+  assert.equal(concurrency(accepted).active, 0)
+  const reset = apply(verifying, 'reconcile', { kind: 'missing_worktree', action: 'planned' })
+  assert.equal(reset.orders[0].reviewedSha, undefined)
+  assert.equal(reset.orders[0].candidateSha, undefined)
+  assert.deepEqual(reset.orders[0].reviews, verifying.orders[0].reviews)
+  assert.deepEqual(reconcileDiagnostics(reset, [], []), [])
+})
+
+test('a planning blocker resumes planning only and a manual retry cannot renew a spent budget', () => {
+  const planned = apply(initialState(), 'add')
+  const hard = apply(planned, 'fail', { kind: 'hard_blocker', summary: 'No project' })
+  assert.equal(hard.orders[0].stage, 'needs-you')
+  const ready = apply(hard, 'resolve', { action: 'approve' })
+  assert.equal(ready.orders[0].stage, 'planned')
+  assert.deepEqual(ready.mergeQueue, [])
+  const retry = state => apply(state, 'fail', { kind: 'transient_retryable', summary: 'stalled' })
+  const first = retry(start(ready))
+  const resumed = apply(retry(first), 'resolve', { action: 'approve' })
+  assert.equal(resumed.orders[0].stage, 'building')
+  const failed = retry(resumed).orders[0]
+  assert.equal(failed.autoRetries, 1)
+  assert.equal(failed.stage, 'needs-you')
+  assert.equal(failed.history.at(-1).failureKind, 'transient_retryable')
+})

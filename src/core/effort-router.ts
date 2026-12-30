@@ -102,7 +102,7 @@ export function defaultConfig(): FactoryConfig {
       configs[role].effortMap = { easy: fixed, medium: fixed, hard: fixed }
     }
   }
-  return { mode: 'semi-auto', mergePolicy: 'manual-pr', maxReviewRounds: 3, roles: configs }
+  return { mode: 'semi-auto', mergePolicy: 'manual-pr', maxReviewRounds: 3, maxConcurrency: 2, maxAutoRetries: 1, roles: configs }
 }
 
 export type ConfigPatch = Partial<Omit<FactoryConfig, 'roles' | 'attachedBot' | 'githubIntake'>> & {
@@ -119,7 +119,7 @@ export function configure(base: FactoryConfig, patch: ConfigPatch, catalog: Mode
     patch &&
       typeof patch === 'object' &&
       !Array.isArray(patch) &&
-      Object.keys(patch).every((k) => ['mode', 'mergePolicy', 'maxReviewRounds', 'roles'].includes(k)),
+      Object.keys(patch).every((k) => ['mode', 'mergePolicy', 'maxReviewRounds', 'maxConcurrency', 'maxAutoRetries', 'roles'].includes(k)),
     '未知配置项'
   )
   check(
@@ -134,6 +134,10 @@ export function configure(base: FactoryConfig, patch: ConfigPatch, catalog: Mode
     Number.isInteger(next.maxReviewRounds) && next.maxReviewRounds >= 1 && next.maxReviewRounds <= 10,
     '审查上限必须是 1~10 的整数'
   )
+  check(Number.isInteger(next.maxConcurrency) && next.maxConcurrency >= 1 && next.maxConcurrency <= 6,
+    '最大并行数必须是 1~6 的整数')
+  check(Number.isInteger(next.maxAutoRetries) && next.maxAutoRetries >= 0 && next.maxAutoRetries <= 3,
+    '自动重试上限必须是 0~3 的整数')
   for (const [key, value] of Object.entries(patch.roles ?? {})) {
     check(Object.hasOwn(base.roles, key) && value && typeof value === 'object', '角色无效')
     const role = key as keyof FactoryConfig['roles']

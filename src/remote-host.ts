@@ -102,7 +102,7 @@ function remoteHost(bot: BotDirectoryItem, query: ReturnType<typeof pairedQuery>
       const { result } = await query(['bot', 'work', 'list', '--bot', id, '--json'], 2500)
       const records = result?.items ?? result?.workers
       check(
-        Array.isArray(records) &&
+        Array.isArray(records) && !result.truncated && !result.nextCursor && !result.hasMore &&
           (!result.botId || result.botId === id) &&
           (!result.botName || result.botName === bot.name),
         '远端 Worker 目录无效'

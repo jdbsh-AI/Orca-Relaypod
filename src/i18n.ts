@@ -12,6 +12,21 @@ export function normalizeLocale(input: unknown): Locale {
 
 // One [zh, en, ja] row per message. Keep presentation separate from ledger values.
 const messages = {
+  retryOnce: ["重试一次", "Retry once", "1 回だけ再試行"],
+  takeOver: ["人工接管", "Take over", "手動で引き継ぐ"],
+  fixedContinue: ["已修复，继续", "Fixed, resume", "解決済み、再開"],
+  retryQuestion: ["自动重试次数已用完，下一步如何处理？", "Automatic retries exhausted. What next?", "自動再試行の上限に達しました。次の対応は？"],
+  ownerQuestion: ["已由你接管。处理完成后继续？", "You are in control. Resume when ready?", "手動対応中です。対応後に再開しますか？"],
+  blockedQuestion: ["已暂停。确认问题已解决后继续？", "Paused. Has the issue been resolved?", "停止中です。問題は解決しましたか？"],
+  stale_dispatch: ["派单已失联，尚未收到回执", "Worker no longer active. No receipt yet.", "ワーカー停止、結果未受信"],
+  missing_worktree: ["本机工作树已不在清单中", "Local worktree no longer listed.", "ローカルの Worktree が一覧にありません"],
+  noSlot: ["已达到并行上限", "All Worker slots are in use.", "並列数が上限に達しています。"],
+  concurrencyRange: ["最大并行数必须是 1~6 的整数", "Choose 1 to 6 parallel Workers.", "並列数は 1～6 の整数で指定してください。"],
+  autoRange: ["自动重试上限必须是 0~3 的整数", "Choose 0 to 3 automatic retries.", "再試行は 0～3 の整数で指定してください。"],
+  steerFailed: ["纠偏发送失败", "Could not send the instruction.", "指示を送信できませんでした。"],
+  invalidSteer: ["纠偏指令无效", "Invalid Worker instruction.", "指示が無効です。"],
+  notRunning: ["无法确认 Worker 正在运行", "Could not verify a running Worker.", "稼働中のワーカーを確認できません。"],
+  noAnomaly: ["异常已变化，请刷新后重试", "The anomaly changed. Refresh and retry.", "状態が変わりました。更新してください。"],
   bar: ["{running} 运转中 · {needs} 待确认", "Running {running} · Needs you {needs}", "稼働中 {running} 件 · 要確認 {needs} 件"],
   adopt: ["纳管已有 Worktree", "Tracking existing worktree", "既存の Worktree を管理"],
   submit: ["提交独立审查", "Submitted for independent review", "独立レビューに提出"],

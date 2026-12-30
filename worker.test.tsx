@@ -163,6 +163,7 @@ async function setup(
   }
   async function queryCli(args: string[]) {
     bootstrap.calls.push(args)
+    if (args[1] === 'send') return { ok: true, result: { messageId: 'msg_42', private: 'omit' } }
     if (bootstrap.fail === args[1]) throw new Error('private error')
     if (args[0] === 'repo') return { result: { repos: [{ id: 'local', path: dir }] } }
     if (args[0] === 'webhooks') return { result: { hooks: bootstrap.hooks } }
@@ -258,6 +259,8 @@ async function setup(
     session.request('factory.' + name, input)
   const snapshot = async () =>
     (await request('snapshot')) as unknown as {
+      anomalies: { orderId: string; kind: string }[]
+      concurrency: { active: number; limit: number; available: number }
       locale: string
       demo: boolean
       revision: number
@@ -2145,3 +2148,92 @@ for (const [locale, notification, question] of [
       assert.equal(readFileSync(file, 'utf8'), raw)
     }))
 }
+
+test('steering rechecks the bound live Worker, strips controls and returns only the receipt', () =>
+  fixture(async ({ request, runtime, bootstrap, directory }) => {
+    const input = { dispatchId: 'ctx_run', message: 'check\nlogs\u0000 $(echo test)' }
+    await assert.rejects(request('worker.steer', input))
+    await request('bot.attach', { demo: false, revision: 0, botId: 'bot-a', mode: 'workflow' })
+    runtime.workers.push({ id: 'job', agent: null, title: 'Build', state: 'running',
+      workspace: null, dispatchId: 'ctx_run' })
+    const sends = () => bootstrap.calls.filter(a => a[1] === 'send')
+    const invalidInputs: Record<string, JsonValue>[] = [
+      { dispatchId: 'ctx_run;bad' }, { dispatchId: 'ctx_other' }, { dispatchId: 'term_fake' },
+      { message: '\u0000\n' }, { message: 'x'.repeat(1001) }, { message: '' }, { message: '--environment' },
+      { demoMode: true }, { environment: 'wrong' }, { to: 'bot:unrelated' }
+    ]
+    for (const invalid of invalidInputs) await assert.rejects(request('worker.steer', { ...input, ...invalid }))
+    for (const status of ['waiting', 'permission', 'blocked', 'stopped', 'done', 'idle']) {
+      runtime.workers[0].state = status
+      await assert.rejects(request('worker.steer', input))
+    }
+    runtime.workers[0].state = 'working'
+    runtime.stale = true
+    await assert.rejects(request('worker.steer', input))
+    runtime.stale = false
+    assert.equal(sends().length, 0)
+    assert.deepEqual(await request('worker.steer', input), { ok: true, messageId: 'msg_42' })
+    assert.deepEqual(sends(), [['orchestration', 'send', '--to', 'dispatch:ctx_run', '--subject',
+      'Relaypod Steer', '--body', 'check logs $(echo test)', '--json']])
+    directory.shift()
+    await assert.rejects(request('worker.steer', input))
+    await request('demo.load')
+    await assert.rejects(request('worker.steer', input))
+    assert.equal(sends().length, 1)
+  }))
+
+test('reconcile revalidates inventories and revision, keeps audit evidence and never writes in demo', () =>
+  fixture(async ({ request, snapshot, runtime, host }) => {
+    await request('bot.attach', { demo: false, revision: 0, botId: 'bot-a', mode: 'workflow' })
+    const { stateFile } = await snapshot()
+    const meta = { id: 'one', at: '2026-12-30' }
+    updateState(stateFile, 1, s => transition(s, { ...meta, type: 'add', title: 'Track' }))
+    updateState(stateFile, 2, s => transition(s, { ...meta, type: 'start', dispatchId: 'ctx_dev', worktreeId: '/missing' }))
+    const initial = readFileSync(stateFile, 'utf8')
+    const view = await snapshot()
+    assert.deepEqual(view.concurrency, { limit: 2, active: 1, available: 1 })
+    assert.deepEqual(view.anomalies, [
+      { orderId: 'one', kind: 'stale_dispatch' }, { orderId: 'one', kind: 'missing_worktree' }
+    ])
+    const input = { id: 'one', action: 'needs-you', kind: 'stale_dispatch', expectedRevision: 3 }
+    for (const invalid of [{ demoMode: true }, { expectedRevision: 1 }, { id: 'other' }, { action: 'merge' }])
+      await assert.rejects(request('order.reconcile', { ...input, ...invalid } as JsonValue))
+    runtime.stale = true
+    host.respond('workspace.list', { workspaces: [], truncated: true })
+    assert.deepEqual((await snapshot()).anomalies, [])
+    runtime.stale = false
+    runtime.workers.push({ id: 'job', dispatchId: 'ctx_dev', workspace: null, agent: null, title: 'Develop', state: 'running' })
+    await assert.rejects(request('order.reconcile', input))
+    assert.equal(readFileSync(stateFile, 'utf8'), initial)
+    runtime.workers.length = 0
+    host.respond('workspace.list', { workspaces: [], truncated: false })
+    assert.deepEqual(await request('order.reconcile', input), { ok: true, revision: 4 })
+    const paused = await snapshot()
+    assert.equal(paused.orders[0].stage, 'needs-you')
+    assert.deepEqual(paused.anomalies, [])
+    assert.equal(paused.orders[0].needsYouCard?.options.length, 2)
+    await assert.rejects(request('order.reconcile', input))
+    await request('order.resolve', { id: 'one', demo: false, revision: 4, action: 'approve' })
+    const reset = { ...input, expectedRevision: 5, action: 'planned', kind: 'missing_worktree' }
+    await request('order.reconcile', reset)
+    const order = readState(stateFile).orders[0]
+    assert.equal(order.stage, 'planned')
+    assert.equal(order.worktreeId, undefined)
+    assert.equal(order.dispatchId, undefined)
+    assert.equal(order.history.at(-1)?.worktreeId, '/missing')
+    assert.equal(order.history.at(-1)?.role, 'owner')
+    await request('demo.load')
+    await assert.rejects(request('order.reconcile', reset))
+  }))
+
+test('configuration RPC accepts bounded integers only, including zero retries', () =>
+  fixture(async ({ request, snapshot }) => {
+    const guard = { revision: 0, demo: false }
+    const invalid: JsonValue[] = [{ maxConcurrency: 7 }, { maxConcurrency: 0 }, { maxConcurrency: '3' },
+      { maxAutoRetries: null }, { maxAutoRetries: -1 }, { maxAutoRetries: 4 }, { maxAutoRetries: 1.1 }]
+    for (const config of invalid) await assert.rejects(request('config.save', { ...guard, config }))
+    await request('config.save', { ...guard, config: { maxConcurrency: 6, maxAutoRetries: 0 } })
+    const view = await snapshot()
+    assert.equal(view.config.maxAutoRetries, 0)
+    assert.deepEqual(view.concurrency, { limit: 6, active: 0, available: 6 })
+  }))

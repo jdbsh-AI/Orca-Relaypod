@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { createRequire } from 'node:module'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
@@ -10,8 +11,39 @@ const source = ['i18n.js', 'app.js'].map(file =>
   readFileSync(new URL('../panel/' + file, import.meta.url), 'utf8')
 ).join('\n')
 
+// Replacing the template invalidates all nodes, just as in the browser.
+function headerFixture() {
+  let markup, parts
+  return {
+    set innerHTML(value) {
+      markup = value
+      parts = {}
+      for (const [tag, part] of value.matchAll(/<[^>]+data-part="([^"]+)"[^>]*>/g)) {
+        parts[part] = {
+          dataset: { part, action: tag.match(/data-action="(.*?)"/)?.[1], value: tag.match(/data-value="(.*?)"/)?.[1] },
+          isConnected: true,
+          classList: { toggle() {} },
+          remove() { this.isConnected = false },
+          setAttribute(name, value) { this[name] = value },
+          textContent: ''
+        }
+      }
+    },
+    get innerHTML() { return markup },
+    get parts() { return parts },
+    append(node) { node.isConnected = true },
+    insertBefore(node) { node.isConnected = true },
+    querySelectorAll(selector) {
+      if (selector === '[data-part]') return Object.values(parts)
+      assert.equal(selector, 'nav button[data-action="tab"]')
+      return parts.nav.isConnected ? Object.values(parts).filter(el => el.dataset.action === 'tab') : []
+    }
+  }
+}
+
 // Drive the actual frame script through the same snapshot and delegated clicks as Orca.
 async function mount({
+  pending = {},
   locale = 'zh-CN',
   focusResult = { switched: 'workspace', reason: 'fallback', workspaceName: 'Main' },
   orders = [],
@@ -51,8 +83,25 @@ async function mount({
   if (liveBotWork) snapshot.config.attachedBot ??= { name: 'Bot', mode: 'observe' }
   const events = {}
   const elements = {
-    header: {},
+    header: headerFixture(),
     main: {
+      set innerHTML(value) {
+        this.markup = value
+        if (value.includes('id="url"')) elements['#url'] = { value: '' }
+      },
+      get innerHTML() { return this.markup },
+      querySelectorAll(selector) {
+        if (selector !== '[data-role]') return []
+        const main = this
+        return [...this.markup.matchAll(/data-role="(.*?)">/g)].map(([, role]) => ({
+          dataset: { role },
+          contains: () => false,
+          set innerHTML(value) {
+            main.markup = main.markup.replace(new RegExp('data-role="' + role + '">[^]*?</section>'),
+              () => 'data-role="' + role + '">' + value + '</section>')
+          }
+        }))
+      },
       addEventListener(name, fn) {
         events[name] = fn
       }
@@ -114,6 +163,7 @@ async function mount({
           if (name === 'factory.config.save')
             snapshot.config = configure(snapshot.config, data.config, models)
           requests.push(name)
+          if (pending[name]) return pending[name].promise
           if (name === 'factory.worker.focus') return focusResult
           if (name === 'factory.bot.bootstrap.status' && bootstrapStatus) return bootstrapStatus(data)
           return snapshot
@@ -133,6 +183,135 @@ async function mount({
     switchLocale(next) { locale = next; return events.visibilitychange() } }
 }
 
+test('refresh, locale changes and Config snapshots preserve all three tab nodes', async () => {
+  const frame = await mount()
+  const tabs = () => frame.header.querySelectorAll('nav button[data-action="tab"]')
+  const original = tabs()
+  assert.deepEqual(original.map(button => button.dataset.value), ['map', 'loop', 'config'])
+  for (const button of original) {
+    frame.click(button.dataset)
+    frame.events['factory.updated']({})
+    await frame.events.updated()
+    await frame.switchLocale(button === original[1] ? 'ja' : 'en')
+    tabs().forEach((node, i) => assert.equal(node, original[i]))
+    assert.equal(tabs().length, 3)
+    assert.equal(button['aria-current'], 'true')
+  }
+})
+
+test('pending wake serializes writes while Loop and Config open synchronously', async () => {
+  const wake = Promise.withResolvers()
+  const frame = await mount({ webhookConfigured: true, pending: { 'factory.webhook.test': wake } })
+  frame.click({ action: 'wake' })
+  frame.click({ action: 'wake' })
+  assert.equal(frame.requests.filter(name => name === 'factory.webhook.test').length, 1)
+  for (const value of ['loop', 'config']) {
+    frame.click({ action: 'tab', value })
+    assert.equal(frame.header.parts[value]['aria-current'], 'true')
+    assert.equal(frame.main.className, value)
+    assert.match(frame.main.innerHTML, value === 'loop' ? /class="lane/ : /id="settings"/)
+  }
+  wake.resolve({})
+  await new Promise(setImmediate)
+  assert.equal(frame.main.className, 'config')
+})
+
+test('first Config click renders before models and fills roles without replacing the Webhook input', async () => {
+  const models = Promise.withResolvers()
+  const frame = await mount({ pending: { 'factory.models': models } })
+  frame.click({ action: 'tab', value: 'config' })
+  assert.equal(frame.header.parts.config['aria-current'], 'true')
+  assert.equal(frame.main.className, 'config')
+  assert.match(frame.main.innerHTML, /id="settings"/)
+  assert.doesNotMatch(frame.main.innerHTML, /late-model/)
+  const input = frame.elements['#url']
+  input.value = 'https://example.invalid/draft'
+  models.resolve({ models: [{ agent: 'codex', model: 'late-model', efforts: [] }] })
+  await new Promise(setImmediate)
+  assert.match(frame.main.innerHTML, /<option value="late-model"/)
+  assert.equal(frame.elements['#url'], input)
+  assert.equal(input.value, 'https://example.invalid/draft')
+})
+
+test('role navigation retries failed catalogs and ignores superseded responses after leaving Config', async () => {
+  const first = Promise.withResolvers()
+  const pending = { 'factory.models': first }
+  const frame = await mount({ pending })
+  frame.click({ action: 'role', value: 'planner' })
+  assert.equal(frame.main.className, 'config')
+  first.reject(new Error('offline'))
+  await new Promise(setImmediate)
+  assert.equal(frame['#toast'].hidden, false)
+  frame.click({ action: 'tab', value: 'map' })
+  const slow = Promise.withResolvers()
+  pending['factory.models'] = slow
+  frame.click({ action: 'tab', value: 'config' })
+  frame.click({ action: 'tab', value: 'loop' })
+  frame.click({ action: 'tab', value: 'config' })
+  assert.equal(frame.requests.filter(name => name === 'factory.models').length, 2)
+  const latest = Promise.withResolvers()
+  pending['factory.models'] = latest
+  frame.click({ action: 'models' })
+  frame.click({ action: 'tab', value: 'loop' })
+  latest.resolve({ models: [{ agent: 'codex', model: 'latest-model', efforts: [] }] })
+  slow.resolve({ models: [{ agent: 'codex', model: 'old-model', efforts: [] }] })
+  await new Promise(setImmediate)
+  assert.equal(frame.main.className, 'loop')
+  frame.click({ action: 'tab', value: 'config' })
+  assert.match(frame.main.innerHTML, /latest-model/)
+  assert.doesNotMatch(frame.main.innerHTML, /old-model/)
+})
+
+// Use the same optional Playwright installation as scripts/panel-smoke.mjs.
+if (process.env.PLAYWRIGHT_MODULE) test('Chrome delivers a single click across pointer-down refreshes', async () => {
+  const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE)
+  const browser = await chromium.launch({ channel: 'chrome' })
+  try {
+    const page = await browser.newPage({ viewport: { width: 320, height: 750 } })
+    await page.addInitScript(snapshot => {
+      window.orca = { locale: 'zh', plugin: {
+        request(name) {
+          if (name === 'factory.models') return new Promise(resolve => { window.complete = resolve })
+          if (name === 'factory.webhook.test') return new Promise(resolve => { window.finishWake = resolve })
+          return snapshot
+        }
+      } }
+    }, { ...initialState(), stats: snapshotStats([]), workspaces: [], bots: [], agents: [], webhookConfigured: true })
+    await page.goto(new URL('../panel/index.html', import.meta.url).href)
+    const buttons = page.locator('nav button[data-action="tab"]')
+    await buttons.first().waitFor()
+    const original = await buttons.elementHandles()
+    assert.equal(original.length, 3)
+    await page.click('[data-action=wake]')
+    assert.equal(await page.evaluate(() => busy), true)
+    for (const view of ['loop', 'map', 'config']) {
+      const rect = await page.locator(`nav [data-value="${view}"]`).boundingBox()
+      await page.mouse.move(rect.x + rect.width / 2, rect.y + rect.height / 2)
+      await page.mouse.down()
+      await page.evaluate(() => refresh(true))
+      await page.mouse.up()
+      assert.equal(await page.locator('main').getAttribute('class'), view)
+      assert.equal(await page.locator('nav [aria-current=true]').getAttribute('data-value'), view)
+      assert.ok(await buttons.evaluateAll((nodes, prior) =>
+        nodes.length === 3 && nodes.every((node, i) => node === prior[i]), original))
+    }
+    await page.evaluate(() => window.finishWake({}))
+    await page.fill('#url', 'https://example.invalid/draft')
+    await page.fill('[name=maxReviewRounds]', '7')
+    const before = await page.evaluate(() => {
+      window.scrollTo(0, 180)
+      return window.scrollY
+    })
+    await page.evaluate(() => window.complete({ models: [{ agent: 'codex', model: 'added', efforts: [] }] }))
+    await page.waitForSelector('option[value=added]', { state: 'attached' })
+    assert.equal(await page.inputValue('#url'), 'https://example.invalid/draft')
+    assert.equal(await page.inputValue('[name=maxReviewRounds]'), '7')
+    assert.equal(await page.evaluate(() => window.scrollY), before)
+  } finally {
+    await browser.close()
+  }
+})
+
 test('the guide isolates the previous board, escapes names and opens only the focused Bot setup', async () => {
   const attachedBot = { botId: 'a', name: 'A"<img>&', mode: 'workflow' }
   const focusedBot = { id: 'b', name: "B'<svg>&", attached: false }
@@ -150,14 +329,15 @@ test('the guide isolates the previous board, escapes names and opens only the fo
   assert.match(guide, /SOUL.md[^]*MEMORY.md/)
   assert.match(frame.header.innerHTML, /data-action="refresh"/)
   assert.doesNotMatch(
-    frame.header.innerHTML + guide,
+    guide,
     /<img>|<svg>|metrics|modes|<nav|调度中枢|data-action="wake"|待你确认/
   )
+  for (const part of ['board', 'nav', 'notice']) assert.equal(frame.header.parts[part].isConnected, false)
   frame.click({ action: 'preview' })
   await new Promise(setImmediate)
   assert.equal(frame.main.className, 'map')
-  assert.match(frame.header.innerHTML, /跨 Bot 预览 · 唤醒目标「A&quot;&lt;img&gt;&amp;」/)
-  assert.match(frame.header.innerHTML, /返回「B&#39;&lt;svg&gt;&amp;」引导页/)
+  assert.equal(frame.header.parts.target.textContent, '跨 Bot 预览 · 唤醒目标「A"<img>&」')
+  assert.equal(frame.header.parts.back.textContent, "返回「B'<svg>&」引导页")
   assert.match(frame.main.innerHTML, /data-action="wake" title="唤醒 A&quot;&lt;img&gt;&amp;"/)
   assert.match(frame.main.innerHTML, />唤醒 A&quot;&lt;img&gt;&amp;</)
   frame.click({ action: 'returnGuide' })
@@ -251,7 +431,7 @@ test('remote host details are escaped and changing focus revokes the session pre
   await new Promise(setImmediate)
   assert.equal(frame.main.className, 'guide')
   assert.match(frame.main.innerHTML, /新项目/)
-  assert.doesNotMatch(frame.header.innerHTML, /跨 Bot 预览/)
+  assert.equal(frame.header.parts.notice.isConnected, false)
   frame.snapshot.focusedBot = null
   frame.click({ action: 'refresh' })
   await new Promise(setImmediate)
@@ -428,9 +608,12 @@ test('live dispatches count once and render in role-specific lanes without order
     acceptance: [{ kind: 'worker', title: '验收确认', state: 'blocked' }]
   }
   const frame = await mount({ liveBotWork, roleThreads })
-  assert.match(frame.header.innerHTML, /同步不完整/)
-  assert.match(frame.header.innerHTML, /运转中 <b>3<\/b>/)
-  assert.match(frame.header.innerHTML, /待你确认 <b>1<\/b>/)
+  assert.equal(frame.header.parts.incomplete.hidden, false)
+  assert.match(frame.header.parts.incomplete.textContent, /同步不完整/)
+  assert.equal(frame.header.parts.running.textContent, '运转中')
+  assert.equal(frame.header.parts.runningCount.textContent, 3)
+  assert.equal(frame.header.parts.needs.textContent, '待你确认')
+  assert.equal(frame.header.parts.needsCount.textContent, 1)
   assert.match(frame.main.innerHTML, /待确认 · 验收确认/)
   assert.match(frame.main.innerHTML, /规划路径/)
   assert.match(frame.main.innerHTML, /检查 &lt;PR&gt;/)
@@ -917,7 +1100,7 @@ test('remote Map uses seven calendar days and Loop, Config and the host badge es
     workspaces: [{ id: 'wt', name: 'Feature ' + attack, hostId: environment, kind: 'worktree' }],
     models: [{ agent: 'codex', model: 'remote-' + attack, efforts: ['high'] }]
   })
-  assert.match(frame.header.innerHTML, /远端 · Host &lt;img/)
+  assert.match(frame.header.parts.remote.textContent, /远端 · Host <img/)
   assert.match(frame.main.innerHTML, /近 7 天合并[^]*?class="orange">2</)
   assert.match(frame.main.innerHTML, /Feature &lt;img/)
   assert.doesNotMatch(frame.main.innerHTML, /data-action="adopt"|<img /)
@@ -1044,4 +1227,28 @@ test('heatmap uses relative intensity, localized civil weekdays and counts only 
     for (const n of [0, 1, 2, 3])
       assert.ok(main.innerHTML.includes('heat-cell lv' + n + '">' + (n || '') + '</span>'))
   }
+})
+
+test('only live Worker rows expose steering and Loop escapes anomaly titles and identifiers', async () => {
+  const threads = ['working', 'waiting', 'done', 'blocked'].map((state, i) =>
+    ({ state, title: 'Worker', dispatchId: 'ctx_' + i, kind: 'worker' }))
+  const frame = await mount({ locale: 'en', roleThreads: { developer: threads } })
+  assert.equal(frame.main.innerHTML.match(/data-action="steer"/g).length, 1)
+  assert.match(frame.main.innerHTML, /data-action="steer" data-id="ctx_0"/)
+  const id = 'a"><img src=x>'
+  frame.snapshot.orders.push({ id, title: '<img src=x>', stage: 'building', difficulty: 'easy' })
+  frame.click({ action: 'tab', value: 'loop' })
+  await new Promise(setImmediate)
+  assert.doesNotMatch(frame.main.innerHTML, /class="card stack anomalies"/)
+  frame.snapshot.anomalies = [{ orderId: id, kind: 'stale_dispatch' }]
+  frame.click({ action: 'refresh' })
+  await new Promise(setImmediate)
+  assert.doesNotMatch(frame.main.innerHTML, /<img/)
+  assert.match(frame.main.innerHTML, /&lt;img src=x&gt;/)
+  assert.equal(frame.main.innerHTML.match(/data-action="reconcile"/g).length, 2)
+  frame.click({ action: 'reconcile', value: 'planned', key: 'stale_dispatch', id })
+  await new Promise(setImmediate)
+  const index = frame.requests.indexOf('factory.order.reconcile')
+  assert.equal(frame.payloads[index].expectedRevision, 0)
+  assert.equal(frame.payloads[index].id, id)
 })

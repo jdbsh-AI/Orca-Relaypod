@@ -36,6 +36,19 @@ Relaypod 的 Webhook 使用 `source=relaypod`，只提示重读 Mise。收到 `i
 - `needs-you`、`circuitBroken`、已取消或已交付一律停手。任务状态、模型或工作区不明时只查证。出现写锁或版本冲突，重读 Mise 对账。不要靠覆盖文件或重发外部操作重试。
 - 每笔阶段写入带最近读到的 `--revision "$REV"` 和全库唯一、重试稳定的 `--event-id "$EVENT"`。例如用工单编号、阶段、Dispatch、完整提交 SHA 拼成事件编号。下列命令中的变量按每步真实回执重新赋值。写入成功后更新 REV。每个事件只指定一个写入者，默认由协调者核验并写入。
 
+## 并行配额、故障分流与对账
+
+- 每次派单前重读 `mise --json`，把 `concurrency.limit`（`maxConcurrency` 默认 2，范围 1–6）作为全角色共享上限。核实当前 Bot 与 Run 的真实派单，含规划、重试和等待授权者。每个执行工单预留一席，移交下一阶段或在原树重试可复用原席，但须先确认上个执行者已结束。新任务不得超出 `available`。清单不完整、`runtime.workersStale`、身份不明时先查证，不开新 Worker。降限不终止既有工作。
+- 用 `node "$CTL" reconcile --json` 只读巡检。任一 `incomplete` 为真表示该清单未知。遇到 `stale_dispatch` 或 `missing_worktree` 先查运行记录、回执、主机和路径，再请业主在 Loop 转入待确认或重置回待规划。不得自动清树、删记录、杀进程或直接重派。
+- 启动 reviewer、acceptance 或同阶段替补后立即用 `node "$CTL" stage bind "$ORDER" --dispatch "$DISPATCH" --revision "$REV" --event-id "$EVENT" --json` 绑定本阶段真实派单。审验回执必须匹配绑定。不得复用开发者做审验。纠偏消息仅补充上下文，不能代替审验或授权。
+- 仅有证据表明临时卡死、启动超时或输出流挂起时才报 `transient_retryable`。每个故障回执使用稳定唯一事件编号，摘要不得含秘密。仅在返回 `recommendation=auto_retry` 且非重复、未超授权时，在原工作树、原阶段和同一候选再派一次并绑定。每阶段独立计数，`maxAutoRetries` 默认 1、范围 0–3。耗尽转待确认，`approve` 仅重试一次，`rework` 为人工接管并保持冻结，`cancel` 停止。接管后按新卡同步，直到业主明确恢复。
+- 凭证、配置、权限、环境硬错及未知异常均报 `hard_blocker`，立即冻结。只有业主确认已修复才按卡片 `approve` 恢复原阶段，或明确 `cancel`。故障恢复绝不授予合并许可。非关键巡检或外部拉取超时报 `warning_degrade`，只记警告。仅独立审验打回属于 `review_rejected`，使用原 `stage review|accept --verdict reject`，不得用 `stage fail` 代替或消耗额外轮次。
+
+```sh
+node "$CTL" stage fail "$ORDER" --kind "$KIND" --summary "$SUMMARY" \
+  --revision "$REV" --event-id "$EVENT" --json
+```
+
 ## 规划和模型
 
 1. 调度者核对 `config.roles.scheduler` 与当前 Bot 的 Agent 和模型。面板配置无法改变已运行会话。如不相符，先请业主在 Bot 中选择正确模型。
@@ -135,7 +148,7 @@ node "$CTL" order show "$ORDER" --json
 
 ### 面板先答与恢复
 
-面板成功裁决后清空卡片，在 owner 历史保留 `orcaItemNumber`、`action` 和原文 `summary`。已配置 Webhook 的绑定卡会请求唤醒，未配置或请求失败时在下次唤醒补同步。核对历史和 Item 活动，确认当前仍是本轮问题且未同步后，使用最新 `--expected-version` 在原 Item 写入简短结论。继续或重修用 `orca bot item set "$ITEM" --status in-progress --comment "$RESULT" --expected-version "$VERSION" --json`，明确取消用 `--status canceled --reason "$REASON"`，禁止强制关闭。重复邮件、已有裁决、版本冲突或回复交错时重读双方，以首次成功写入为准，冲突报告业主，不重复 resolve、派单或修改其他轮次。
+除人工接管仍保留冻结卡外，面板成功裁决后清空卡片，在 owner 历史保留 `orcaItemNumber`、`action` 和原文 `summary`。已配置 Webhook 的绑定卡会请求唤醒，未配置或请求失败时在下次唤醒补同步。核对历史和 Item 活动，确认当前仍是本轮问题且未同步后，使用最新 `--expected-version` 在原 Item 写入简短结论。继续或重修用 `orca bot item set "$ITEM" --status in-progress --comment "$RESULT" --expected-version "$VERSION" --json`，明确取消用 `--status canceled --reason "$REASON"`，禁止强制关闭。重复邮件、已有裁决、版本冲突或回复交错时重读双方，以首次成功写入为准，冲突报告业主，不重复 resolve、派单或修改其他轮次。
 
 双方对齐后按最新账本、既有授权和模式推进一次。熔断批准或重修均从原树新 SHA 重新独立审查，高危或手动 PR 放行后仍须人工合并确认，取消后停止推进并保留历史与工作树。
 

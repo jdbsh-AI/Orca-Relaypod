@@ -13,10 +13,10 @@ import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { check, configure, defaultConfig, field, resolveEffort, roleConfig } from './effort-router.ts'
-import { defaultNeedsYouCard, initialState, validateTree } from './state-machine.ts'
+import { defaultNeedsYouCard, executing, executionDispatch, initialState, localTreePath, validateTree, workspaceOf } from './state-machine.ts'
 import { validatePending } from '../remote-ledger.ts'
-import { levels, roles, stages, validEnvironment } from './types.ts'
-import type { FactoryState, GithubIntakeConfig, MergeWindows, NeedsYouCard, WorkOrder } from './types.ts'
+import { failureKinds, levels, roles, stages, validEnvironment } from './types.ts'
+import type { FactoryState, GithubIntakeConfig, MergeWindows, NeedsYouCard, ReconcileAnomaly, WorkOrder, Worktree } from './types.ts'
 
 export function defaultStatePath(): string {
   return join(homedir(), '.relaypod', 'state.json')
@@ -75,7 +75,7 @@ const validItem = (n: number) => Number.isSafeInteger(n) && n > 0
 const singleLine = (value: string, max: number) =>
   field(value, max) && !/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(value) && value === value.trim()
 
-function validateCard(card: NeedsYouCard) {
+function validateCard(card: NeedsYouCard, count: number) {
   check(
     card &&
       typeof card === 'object' &&
@@ -86,7 +86,7 @@ function validateCard(card: NeedsYouCard) {
       singleLine(card.question, 140) &&
       (card.orcaItemNumber == null || validItem(card.orcaItemNumber)) &&
       Array.isArray(card.options) &&
-      card.options.length === 3,
+      card.options.length === count,
     '决策卡无效'
   )
   for (const option of card.options) {
@@ -123,6 +123,9 @@ function validate(s: FactoryState) {
   )
   const { config } = s
   check(config?.mode && config.mergePolicy && config.maxReviewRounds && config.roles, '工单配置不完整')
+  // Only absent v1 fields receive defaults. Reject null, numeric strings and out-of-range values.
+  if (!Object.hasOwn(config, 'maxConcurrency')) config.maxConcurrency = 2
+  if (!Object.hasOwn(config, 'maxAutoRetries')) config.maxAutoRetries = 1
   const { attachedBot, githubIntake, ...policy } = config
   if (githubIntake !== undefined) validateGithubIntake(githubIntake)
   if (attachedBot?.transport === 'remote-items') {
@@ -182,6 +185,16 @@ function validate(s: FactoryState) {
         typeof o.highRisk === 'boolean',
       '工单记录无效'
     )
+    check(o.autoRetries === undefined || (Number.isInteger(o.autoRetries) && o.autoRetries >= 0 &&
+      o.autoRetries <= 3), '重试次数无效')
+    const failure = o.lastFailure
+    check(failure == null || (failureKinds.includes(failure.kind) && field(failure.at) &&
+      Number.isFinite(Date.parse(failure.at)) && field(failure.summary, 2000) &&
+      typeof failure.recoverable === 'boolean'), '故障记录无效')
+    if (o.resumeStage !== undefined)
+      check(o.stage === 'needs-you' && ['planned', 'building', 'proving'].includes(o.resumeStage) &&
+        ['retry-limit', 'blocker', 'takeover', 'stale_dispatch', 'missing_worktree'].includes(o.needsYouReason ?? ''),
+        '恢复阶段无效')
     if (o.worktree !== undefined) {
       validateTree(o.worktree)
       check(
@@ -194,7 +207,9 @@ function validate(s: FactoryState) {
     }
     if (o.needsYouCard !== undefined) {
       check(o.stage === 'needs-you' && !o.cancelledAt, '工单已无待处理决策')
-      validateCard(o.needsYouCard)
+      validateCard(o.needsYouCard, o.resumeStage && o.needsYouReason !== 'retry-limit' ? 2 : 3)
+      if (o.resumeStage) check(o.needsYouCard.options.some(o => o.action === 'approve') &&
+        o.needsYouCard.options.some(o => o.action === 'cancel'), '决策选项无效')
       const item = o.needsYouCard.orcaItemNumber
       if (item != null) {
         check(!items.has(item), 'Item 已绑定其他决策')
@@ -323,6 +338,47 @@ export function stats(orders: WorkOrder[]) {
   return counts
 }
 
+type WorkerObservation = { dispatchId?: string | null; state: string }
+export const liveWorkerStates = ['working', 'running', 'active', 'waiting', 'blocked', 'permission']
+
+// Reserve one slot per executing order, including an in-flight handoff. A Bot may
+// also have live work outside the ledger. Count each known dispatch only once.
+export function concurrency(state: FactoryState, workers: WorkerObservation[] = []) {
+  const limit = state.config.maxConcurrency
+  const orders = state.orders.filter(executing)
+  const seen = new Set(orders.map(executionDispatch).filter(Boolean))
+  let active = orders.length
+  for (const { dispatchId, state } of workers) {
+    if (!liveWorkerStates.includes(state) || (dispatchId && seen.has(dispatchId))) continue
+    if (dispatchId) seen.add(dispatchId)
+    active++
+  }
+  return { limit, active, available: Math.max(0, limit - active) }
+}
+
+// null means unknown (failed, stale or partial inventory), never an empty host.
+export function reconcileDiagnostics(
+  state: FactoryState,
+  liveWorkers: WorkerObservation[] | null,
+  workspaces: (Worktree & { id?: string; kind?: string })[] | null
+): ReconcileAnomaly[] {
+  const anomalies: ReconcileAnomaly[] = []
+  const live = new Set(liveWorkers?.filter(w => liveWorkerStates.includes(w.state)).map(w => w.dispatchId))
+  const local = workspaces?.filter(w => (!w.kind || w.kind === 'worktree') && (!w.hostId || w.hostId === 'local'))
+  for (const order of state.orders) {
+    if (order.cancelledAt || !['building', 'proving'].includes(order.stage)) continue
+    const dispatch = executionDispatch(order)
+    if (dispatch && liveWorkers && !live.has(dispatch))
+      anomalies.push({ orderId: order.id, kind: 'stale_dispatch' })
+    const id = workspaceOf(order)
+    const path = localTreePath(id, order.worktree)
+    if (path && local && !local.some(w => (id && (w.id ?? w.workspaceId) === id) ||
+      localTreePath(w.id ?? w.workspaceId, w) === path))
+      anomalies.push({ orderId: order.id, kind: 'missing_worktree' })
+  }
+  return anomalies
+}
+
 export function buildMiseSnapshot(state: FactoryState, runtimeSummary: Record<string, unknown> = {}) {
   const routes = Object.fromEntries(
     roles.map((role) => [
@@ -334,6 +390,7 @@ export function buildMiseSnapshot(state: FactoryState, runtimeSummary: Record<st
     revision: state.revision,
     config: state.config,
     routes,
+    concurrency: concurrency(state),
     stats: stats(state.orders),
     runtime: runtimeSummary,
     mergeQueue: state.mergeQueue,

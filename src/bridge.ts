@@ -5,7 +5,7 @@ import { lstat, readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 import { isAbsolute, join, relative, sep } from 'node:path'
-import { safeBotId, validGithubRepo, validateGithubIntake } from './core/store.ts'
+import { liveWorkerStates, safeBotId, validGithubRepo, validateGithubIntake } from './core/store.ts'
 import { webhookBody } from './remote-ledger.ts'
 import { validEnvironment } from './core/types.ts'
 export { validEnvironment }
@@ -283,7 +283,7 @@ function parseItem(row: BotRow) {
   return { number, title: title.trim(), status, dispatchIds: ids.filter((id): id is string => !!id) }
 }
 
-export const liveWorkerStates = ['working', 'running', 'active', 'waiting', 'blocked', 'permission']
+export { liveWorkerStates }
 
 export function parseWorker(row: BotRow) {
   const { id, title, agent, state, workspace } = row
@@ -317,7 +317,7 @@ export function createBotRuntimeLoader(
       check(
         data?.ok === true &&
           result &&
-          Array.isArray(result.items) &&
+          Array.isArray(result.items) && !result.truncated && !result.nextCursor && !result.hasMore &&
           (result.botName === name || (kind === 'work' && result.botName === undefined)) &&
           (result.botId === id || (kind === 'work' && result.botId === undefined)),
         'Bot 运行状态无效'
@@ -347,7 +347,7 @@ export function createBotRuntimeLoader(
     )
   }
   let current: { name: string; id: string; read: ReturnType<typeof reader> } | undefined
-  return async (name: string, verifiedId?: string) => {
+  return async (name: string, verifiedId?: string, refresh = false) => {
     checkBotName(name)
     // The worker already resolved the attachment from its directory. Standalone
     // callers must also have exactly one local, unpaused directory match.
@@ -359,7 +359,7 @@ export function createBotRuntimeLoader(
     }
     check(safeBotId(id), 'Bot 编号无效')
     if (current?.name !== name || current.id !== id) current = { name, id, read: reader(name, id) }
-    return (await current.read()).value
+    return (await current.read(refresh)).value
   }
 }
 
@@ -734,4 +734,51 @@ export async function trigger(url: string, intent: 'test' | 'wake' | RemoteComma
   } catch {
     throw new Error('Webhook 请求失败，请核对地址和 Bot 状态')
   }
+}
+
+// The orchestration inventory is useful for local ledgers without a Bot.
+// Only a complete active list can establish absence. A ready dispatch can
+// still be in progress, and a settled worker can retain an open terminal.
+export async function activeDispatches(query = queryLocalCli) {
+  const { result } = await query(['orchestration', 'worker-list', '--terminal-state', 'active', '--json'], 2500)
+  check(Array.isArray(result?.workers) && !result.truncated && !result.nextCursor &&
+    !result.hasMore && !result.warnings?.length && (!result.scope || result.scope.source === 'all'),
+    '无法确认 Worker 正在运行')
+  return (result.workers as BotRow[]).map(w => {
+    check(field(w?.dispatchId) && field(w.state), '无法确认 Worker 正在运行')
+    const ended = ['failed', 'stopped', 'exited', 'done', 'completed', 'cancelled'].includes(w.state)
+    return { dispatchId: w.dispatchId, state: ended ? w.state : 'active' }
+  })
+}
+
+export async function localWorkspaces(query = queryLocalCli) {
+  const { result } = await query(['worktree', 'ps', '--limit', '5000', '--json'], 3500)
+  const rows = result?.worktrees ?? result?.workspaces
+  check(Array.isArray(rows) && !result.truncated && !result.hasMore && !result.nextCursor &&
+    !(result.totalCount > rows.length), '工作区清单不完整')
+  return (rows as BotRow[]).map(w => {
+    const id = w?.worktreeId ?? w?.id
+    check(field(id, 4096) || field(w?.path, 4096), '工作区清单不完整')
+    return { id: field(id, 4096) ? id : undefined, path: field(w.path, 4096) ? w.path : null,
+      hostId: field(w.hostId) ? w.hostId : null }
+  })
+}
+
+export function steerText(value: unknown) {
+  check(typeof value === 'string' && value.length <= 1000, '纠偏指令无效')
+  const message = value.replace(/[\p{Cc}\p{Cf}\u2028\u2029]+ */gu, ' ').trim()
+  check(message && !message.startsWith('--'), '纠偏指令无效')
+  return message
+}
+
+// The caller supplies the verified directory binding, never a selector from the frame.
+export async function sendSteer(dispatchId: string, message: string, environment: string | null, query = queryLocalCli) {
+  check(validDispatch(dispatchId) && (environment === null || validEnvironment(environment)), '纠偏指令无效')
+  const { ok, result } = await query([
+    'orchestration', 'send', '--to', 'dispatch:' + dispatchId, '--subject', 'Relaypod Steer',
+    '--body', steerText(message), ...(environment ? ['--environment', environment] : []), '--json'
+  ], 4500)
+  const id = result?.messageId ?? result?.message?.id ?? result?.id
+  check(ok !== false && result && result.ok !== false && result.sent !== false, '纠偏发送失败')
+  return { ok: true, messageId: validSession(id) ? id : null }
 }

@@ -3,8 +3,8 @@
 <h1 align="center"><img src="docs/brand-logo-color.svg" width="52" alt=""> Relaypod</h1>
 
 <p align="center">
-  <img alt="v1.0.0" src="https://img.shields.io/badge/version-v1.0.0-e96813">
-  <img alt="Orca Plugin" src="https://img.shields.io/badge/Orca-Plugin-253450">
+  <img alt="v1.1.0" src="https://img.shields.io/badge/version-v1.1.0-e96813">
+  <a href="https://onorca.dev/plugins/jdbsh-ai/orca-relaypod"><img alt="Relaypod on Orca Community Plugins" src="https://img.shields.io/badge/Orca-Community_Plugins-253450"></a>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/MIT-License-137966"></a>
   <img alt="Node 24 Zero-Dep" src="https://img.shields.io/badge/Node_24-Zero--Dep-416345">
 </p>
@@ -12,6 +12,16 @@
 ![Five roles route, build, reject, rework and approve an exact commit in Orca](docs/workflow-demo.gif)
 
 **Follow a change from the first request to the exact commit you approved.** Relaypod puts your Orca Bot, its Workers and their Git Worktrees in one sidebar. Open a role to find its thread, see why a review failed, or decide whether a change can ship.
+
+## New in v1.1.0
+
+- **Instant tab switching.** The top bar stays in place during refreshes, so the first click switches tabs even while data is loading.
+- **Recovery by failure type.** A stall can retry once per stage on the same Worktree. Only review or acceptance rejections count toward the review limit. Missing credentials, configuration errors and unknown failures go straight to **Needs you**. A noncritical timeout records a warning.
+- **Worker limits.** Config defaults to two parallel Workers (1–6) and one automatic retry (0–3). Set retries to zero to disable them. Map shows slots in use. `mise --json` reports the limit, active and available slots. An executing order keeps its slot through handoff.
+- **Steer.** Expand a running Bot Worker in Map to send a short instruction without restarting the thread. Enter sends and Esc closes. The Worker and paired host are checked again before delivery.
+- **Reconciliation.** Loop flags missing local Worktrees and dispatches that stopped before reporting back. Check the evidence, then move the task to **Needs you** or **Planned**. A reset releases the bindings and retains history. `reconcile --json` only reads the local ledger and host inventories. Paired Bots keep their native Items.
+
+Existing v1 ledgers load with the new defaults. After updating the plugin, sync the scheduler instructions for each workflow Bot. The scheduler acts on `stage fail` recommendations and records replacement, review and acceptance dispatches with `stage bind`.
 
 ## What "Relaypod" means
 
@@ -54,7 +64,13 @@ The actual HTML panel running against a simulated host with demo data. Select an
 
 ## Install and try it
 
-Use **Orca 1.4.291 or newer** and **Node 24**. Search [Orca Community Plugins](https://onorca.dev/plugins) for **Relaypod**, or install from GitHub.
+Use **Orca 1.4.291 or newer** and **Node 24**. Open [Relaypod on Orca Community Plugins](https://onorca.dev/plugins/jdbsh-ai/orca-relaypod).
+
+To open Relaypod in the Orca desktop app, paste this link into your browser’s address bar and press Enter.
+
+`orca://plugins/jdbsh-ai.relaypod?catalog=community`
+
+Or install from GitHub with the CLI.
 
 ```sh
 orca plugin install https://github.com/jdbsh-AI/Orca-Relaypod
@@ -109,6 +125,8 @@ Run this example from the repository root in a POSIX shell. The subshell uses a 
   export RELAYPOD_STATE_FILE="$(mktemp -d)/orders.json"
   CTL=src/cli/factory-ctl.mjs
   node "$CTL" init --json
+  node "$CTL" config set --max-concurrency 2 --max-auto-retries 1 --json
+  node "$CTL" mise --json
   node "$CTL" order add --title 'Keep keyboard focus after refresh' --difficulty medium --json
   node "$CTL" order list --json
   node "$CTL" status --json
@@ -121,4 +139,4 @@ Store precedence is `RELAYPOD_STATE_FILE` → `ORCA_FACTORY_STATE_FILE` → `--s
 
 ## License and credits
 
-[MIT License](LICENSE) · Relaypod contributors. Thanks to Lauren Tan for [Noodle](https://github.com/poteto/noodle/blob/main/LICENSE) (MIT) and to the Orca community. See the [v1.0.0 verification notes](docs/verification.md).
+[MIT License](LICENSE) · Relaypod contributors. Thanks to Lauren Tan for [Noodle](https://github.com/poteto/noodle/blob/main/LICENSE) (MIT) and to the Orca community. See the [v1.1.0 verification notes](docs/verification.md).

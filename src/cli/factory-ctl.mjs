@@ -4,6 +4,8 @@ import { randomUUID } from 'node:crypto'
 import {
   botStatePath,
   buildMiseSnapshot,
+  concurrency,
+  reconcileDiagnostics,
   readState,
   statePath,
   stats,
@@ -11,24 +13,26 @@ import {
 } from '../core/store.ts'
 import { adoptWorktreeOrder, changeConfig, transition } from '../core/state-machine.ts'
 import { check, configure } from '../core/effort-router.ts'
-import { loadModels } from '../bridge.ts'
+import { activeDispatches, loadBotRuntime, loadBots, loadModels, localRecord, localWorkspaces } from '../bridge.ts'
 
 const options = {}
 const product = 'Relaypod'
 const usage = [
   'node src/cli/factory-ctl.mjs <command> [--bot <botId>] [--state <path>] [--json] [--full]',
   '--full  工单写入与 order list 返回完整履历，order show 默认完整',
-  'init | status | mise',
+  'init | status | mise | reconcile --json',
   'order add --title <title> [--difficulty easy|medium|hard] [--high-risk] | order list | order show <id>',
   'order adopt --title <title> --workspace-id <id> --branch <branch> [--name <name>] [--path <path>] [--host <host>] [--difficulty <level>] [--high-risk]',
   'stage start <id> --role developer --difficulty <level> [--worktree <id>] [--dispatch <id>]',
+  'stage bind <id> --dispatch <id>',
+  'stage fail <id> --kind transient_retryable|hard_blocker|warning_degrade --summary <text> [--event-id <id>] [--revision <n>]',
   'stage submit <id> --sha <sha>',
   'stage review|accept <id> --verdict pass|reject --summary <text> [--sha <sha>] [--event-id <id>]',
   'stage needs-you-cmd <id> [--item <n>] --json',
   'stage link-item <id> --item <n>',
   'stage resolve <id> --action approve|rework|cancel [--note <text>]',
   'stage merge <id> --sha <approvedSha>',
-  'config show | config set --mode semi-auto|auto [--merge-policy manual-pr|auto-merge-after-review]',
+  'config show | config set [--max-concurrency 1-6] [--max-auto-retries 0-3] [--mode semi-auto|auto] [--merge-policy manual-pr|auto-merge-after-review]',
   'RELAYPOD_STATE_FILE → ORCA_FACTORY_STATE_FILE → --state → --bot → ~/.relaypod/state.json'
 ]
 options.help = { type: 'boolean', short: 'h' }
@@ -57,6 +61,9 @@ for (const key of [
   'mode',
   'merge-policy',
   'max-review-rounds',
+  'max-concurrency',
+  'max-auto-retries',
+  'kind',
   'agent',
   'model',
   'easy',
@@ -137,7 +144,28 @@ async function main() {
     case 'status':
       return overview(state)
     case 'mise':
-      return buildMiseSnapshot(state, { stateFile: file })
+    case 'reconcile': {
+      let bot = null
+      if (attached && !attached.environment) {
+        const matches = (await loadBots().catch(() => []))
+          .filter(b => b.id === attached.botId || b.name === attached.name)
+        if (matches.length === 1 && matches[0].id === attached.botId && localRecord(matches[0]))
+          bot = await loadBotRuntime(matches[0].name, attached.botId).catch(() => null)
+      }
+      if (command === 'mise') {
+        const view = buildMiseSnapshot(state, { stateFile: file })
+        if (bot && !bot.stale) view.concurrency = concurrency(state, bot.workers)
+        if (attached) view.runtime.workersStale = !bot || bot.stale
+        return view
+      }
+      check(!attached?.environment, '远端工单请核对原生 Item')
+      const [workers, spaces] = await Promise.all([
+        attached ? (bot && !bot.stale ? bot.workers : null) : activeDispatches().catch(() => null),
+        localWorkspaces().catch(() => null)
+      ])
+      return { revision: state.revision, anomalies: reconcileDiagnostics(state, workers, spaces),
+        incomplete: { workers: !workers, workspaces: !spaces } }
+    }
     case 'stage needs-you-cmd': {
       const order = state.orders.find((o) => o.id === id)
       const command = decisionCommand(order, v.item)
@@ -166,6 +194,11 @@ async function main() {
       if (v.mode) patch.mode = v.mode
       if (v['merge-policy']) patch.mergePolicy = v['merge-policy']
       if (v['max-review-rounds']) patch.maxReviewRounds = Number(v['max-review-rounds'])
+      for (const [flag, key] of [['max-concurrency', 'maxConcurrency'], ['max-auto-retries', 'maxAutoRetries']]) {
+        if (v[flag] === undefined) continue
+        check(/^\d$/.test(v[flag]), '请指定整数 --' + flag)
+        patch[key] = Number(v[flag])
+      }
       let catalog = []
       if (v.role) {
         const effortMap = {}
@@ -225,6 +258,12 @@ async function main() {
         effort: v.effort
       })
       break
+    case 'stage bind':
+      Object.assign(event, { type: 'bind', dispatchId: v.dispatch })
+      break
+    case 'stage fail':
+      Object.assign(event, { type: 'fail', kind: v.kind, summary: v.summary })
+      break
     case 'stage submit':
       Object.assign(event, { type: 'submit', sha: v.sha })
       break
@@ -259,6 +298,10 @@ async function main() {
   return {
     revision: saved.revision,
     duplicate: saved.revision === expected,
+    ...(event.type === 'fail' && saved.revision !== expected && {
+      recommendation: order.stage === 'needs-you' ? 'needs_you'
+        : event.kind === 'transient_retryable' ? 'auto_retry' : 'continue'
+    }),
     order: v.full || !order ? order : summarizeOrder(order)
   }
 }

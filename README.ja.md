@@ -3,8 +3,8 @@
 <h1 align="center"><img src="docs/brand-logo-color.svg" width="52" alt=""> Relaypod</h1>
 
 <p align="center">
-  <img alt="v1.0.0" src="https://img.shields.io/badge/version-v1.0.0-e96813">
-  <img alt="Orca Plugin" src="https://img.shields.io/badge/Orca-Plugin-253450">
+  <img alt="v1.1.0" src="https://img.shields.io/badge/version-v1.1.0-e96813">
+  <a href="https://onorca.dev/plugins/jdbsh-ai/orca-relaypod"><img alt="Orca コミュニティプラグインで Relaypod を見る" src="https://img.shields.io/badge/Orca-Community_Plugins-253450"></a>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/MIT-License-137966"></a>
   <img alt="Node 24 Zero-Dep" src="https://img.shields.io/badge/Node_24-Zero--Dep-416345">
 </p>
@@ -12,6 +12,16 @@
 ![5 つの役割で計画から実装、差し戻し、同じ作業ツリーでの修正、同一 SHA の検収までを進める流れ](docs/workflow-demo.gif)
 
 **最初の依頼から、承認したコミットのマージまで。** Relaypod は、Orca の Bot、作業を担当する Worker、各タスクの Git Worktree をサイドバーにまとめます。担当ごとのカードを開くと、該当するスレッドに移動したり、差し戻しの理由を確認したりできます。
+
+## v1.1.0 の新機能
+
+- **タブをすぐに切り替え。** 更新中も上部のタブバーが残るため、データの読み込み中でも最初のクリックでタブが切り替わります。
+- **障害に応じた復旧。** 一時的な停止は、既定で各段階に 1 回、同じ Worktree で再試行します。差し戻し回数に含めるのはレビューと検収の結果だけです。認証情報の不足、設定エラー、原因不明の障害は「要確認」に移し、重要度の低いタイムアウトは警告として記録します。
+- **並列数の上限。** 設定で並列ワーカー数（1～6、既定 2）と自動再試行回数（0～3、既定 1、0 で無効）を変更できます。Map に使用状況を表示し、`mise --json` で上限、使用数、空き数を確認できます。実行中のタスクは引き継ぎ中も 1 枠を確保します。
+- **実行中の指示。** Map で稼働中の Bot ワーカーを開き、指示を入力します。Enter で送信、Esc で閉じます。送信前に割り当て先とペアリング済みホストを再確認し、元のスレッドを維持します。
+- **台帳の照合。** ローカルの Worktree が見つからない場合や、ワーカーが結果を返さずに停止した場合は Loop に表示します。状況を確認して「要確認」に移すか「計画待ち」に戻します。リセットしても履歴は残ります。`reconcile --json` はローカルの台帳とホストの一覧を読み取るだけです。リモート Bot は引き続きネイティブの Item を使用します。
+
+v1 の台帳には新しい既定値を適用します。更新後は各ワークフロー Bot のスケジューラ手順を同期してください。スケジューラは `stage fail` の提案に従って復旧し、代替、レビュー、検収の割り当てを `stage bind` で記録します。
 
 ## 名前の由来
 
@@ -54,7 +64,13 @@
 
 ## インストールと最初のタスク
 
-**Orca 1.4.291 以降** と **Node 24** を用意します。[Orca コミュニティプラグイン](https://onorca.dev/plugins) で **Relaypod** を検索するか、GitHub からインストールします。
+**Orca 1.4.291 以降** と **Node 24** を用意し、[Orca コミュニティプラグインの Relaypod ページ](https://onorca.dev/plugins/jdbsh-ai/orca-relaypod)を開きます。
+
+次のリンクをブラウザのアドレスバーに貼り付けて Enter キーを押すと、Orca デスクトップアプリで Relaypod が開きます。
+
+`orca://plugins/jdbsh-ai.relaypod?catalog=community`
+
+CLI で GitHub からインストールすることもできます。
 
 ```sh
 orca plugin install https://github.com/jdbsh-AI/Orca-Relaypod
@@ -109,6 +125,8 @@ Orca HTML panel ↔ worker.ts ↔ src/core/ ↔ state.json ↔ src/cli/factory-c
   export RELAYPOD_STATE_FILE="$(mktemp -d)/orders.json"
   CTL=src/cli/factory-ctl.mjs
   node "$CTL" init --json
+  node "$CTL" config set --max-concurrency 2 --max-auto-retries 1 --json
+  node "$CTL" mise --json
   node "$CTL" order add --title 'Keep keyboard focus after refresh' --difficulty medium --json
   node "$CTL" order list --json
   node "$CTL" status --json
@@ -121,4 +139,4 @@ CLI が台帳を選ぶ優先順位は `RELAYPOD_STATE_FILE` → `ORCA_FACTORY_ST
 
 ## ライセンスと謝辞
 
-[MIT ライセンス](LICENSE) · Relaypod コントリビューター。Lauren Tan 氏の [Noodle](https://github.com/poteto/noodle/blob/main/LICENSE)（MIT）と Orca コミュニティに感謝します。[v1.0.0 の検証結果](docs/verification.md)もご覧ください。
+[MIT ライセンス](LICENSE) · Relaypod コントリビューター。Lauren Tan 氏の [Noodle](https://github.com/poteto/noodle/blob/main/LICENSE)（MIT）と Orca コミュニティに感謝します。[v1.1.0 の検証結果](docs/verification.md)もご覧ください。

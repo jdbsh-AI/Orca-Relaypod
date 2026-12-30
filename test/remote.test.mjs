@@ -246,6 +246,8 @@ async function fixture(t, { earlyContext, readContext = () => null } = {}) {
           nextCursor: args.includes('--cursor') ? null : 'page2'
         }
       }
+    if (cmd === 'orchestration' && op === 'send')
+      return { ok: true, result: { message: { id: 'msg_remote', body: 'omit' } } }
     if (cmd === 'orchestration')
       return {
         result: { worker: { dispatchId: 'ctx_r', worktreeId: 'id42', agentTerminalHandle: 'term_secret' } }
@@ -432,6 +434,8 @@ for (const preset of ['semi-auto', 'auto'])
         config: {
           mode: 'auto',
           maxReviewRounds: 2,
+          maxConcurrency: 5,
+          maxAutoRetries: 0,
           roles: { developer: { agent: 'codex', model: 'remote-x', effortMap: { medium: 'high' } } }
         }
       })
@@ -442,6 +446,9 @@ for (const preset of ['semi-auto', 'auto'])
       assert.doesNotMatch(prompt, /factory-ctl|\.relaypod|\/Users|secret/)
       const policy = JSON.parse(prompt.split('\n').at(-1))
       assert.equal(policy.maxReviewRounds, 2)
+      assert.equal(policy.maxConcurrency, 5)
+      assert.equal(policy.maxAutoRetries, 0)
+      assert.match(prompt, /transient_retryable.*review_rejected.*hard_blocker.*warning_degrade/)
       assert.equal(policy.roles.developer.model, 'remote-x')
       assert.equal(policy.roles.developer.effortMap.medium, 'high')
       assert.equal(Object.keys(policy.roles).length, 4)
@@ -630,4 +637,20 @@ test('remote Done items with epoch-zero placeholders never stretch the merge tim
   assert.equal(result.merged, 4)
   assert.equal(result.mergeWindows.all.total, 1)
   assert.deepEqual(result.mergeWindows, snapshotStats([valid], now).mergeWindows)
+})
+
+test('remote steering requires an exact paired environment and a fresh dispatch, never falls back locally', async t => {
+  const { rpc, calls, mock } = await fixture(t)
+  await rpc('bot.bootstrap', { botId, preset: 'auto' })
+  const input = { dispatchId: 'ctx_r', message: 'Review the new case', environment }
+  for (const change of [{ environment: 'local' }, { environment: undefined },
+    { environment: 'other' }, { dispatchId: 'ctx_unknown' }, { demoMode: true }])
+    await assert.rejects(rpc('worker.steer', { ...input, ...change }))
+  assert.deepEqual(await rpc('worker.steer', input), { ok: true, messageId: 'msg_remote' })
+  mock.offline = 'bot work'
+  await assert.rejects(rpc('worker.steer', input))
+  await rpc('demo.load')
+  await assert.rejects(rpc('worker.steer', input))
+  assert.deepEqual(calls.filter(a => a[1] === 'send'), [['orchestration', 'send', '--to', 'dispatch:ctx_r',
+    '--subject', 'Relaypod Steer', '--body', input.message, '--environment', environment, '--json']])
 })

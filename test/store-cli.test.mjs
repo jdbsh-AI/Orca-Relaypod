@@ -451,3 +451,120 @@ test('store rejects malformed cards, duplicate choices and ambiguous native argu
   const preview = client(file)('stage', 'needs-you-cmd', 'one')
   assert.deepEqual(preview.argv.slice(-4), ['--option', last.label, '--recommended', '2'])
 })
+
+test('v1 defaults load without rewriting legacy bytes and limits reject unsafe values', (t) => {
+  const file = directory(t)
+  const old = add(readState(file))
+  delete old.config.maxAutoRetries
+  delete old.config.maxConcurrency
+  const bytes = JSON.stringify(old)
+  writeFileSync(file, bytes)
+  const cmd = client(file)
+  assert.deepEqual(cmd('mise').concurrency, { limit: 2, active: 0, available: 2 })
+  assert.equal(cmd('config', 'show').config.maxAutoRetries, 1)
+  assert.equal(readFileSync(file, 'utf8'), bytes)
+  for (const [key, flag, invalid] of [
+    ['maxConcurrency', '--max-concurrency', [0, 7, 1.5, '2', null]],
+    ['maxAutoRetries', '--max-auto-retries', [-1, 4, 1.5, '1', null]]
+  ]) {
+    for (const value of invalid) {
+      writeFileSync(file, JSON.stringify({ ...old, config: { ...old.config, [key]: value } }))
+      assert.throws(() => readState(file))
+    }
+    writeFileSync(file, bytes)
+    for (const value of ['', ' ', '1.5', '7', '1e0']) cmd('error', 'config', 'set', flag, value)
+  }
+  assert.equal(cmd('config', 'set', '--max-concurrency', '6', '--max-auto-retries', '3').config.maxConcurrency, 6)
+  assert.equal(cmd('mise').config.maxAutoRetries, 3)
+})
+
+test('CLI retry receipts are idempotent, bounded per phase and independent of review rounds', t => {
+  const cmd = client(directory(t))
+  cmd('config', 'set', '--max-concurrency', '1', '--max-auto-retries', '1')
+  const { id } = cmd('order', 'add', '--title', 'Delivery').order
+  const other = cmd('order', 'add', '--title', 'Wait').order.id
+  const start = ['--role', 'developer', '--difficulty', 'medium']
+  cmd('stage', 'start', id, ...start, '--worktree', '/tmp/a', '--dispatch', 'ctx_dev')
+  assert.deepEqual(cmd('mise').concurrency, { limit: 1, active: 1, available: 0 })
+  cmd('error', 'stage', 'start', other, ...start)
+  const failure = ['stage', 'fail', id, '--summary', 'timeout', '--kind']
+  cmd('error', ...failure, 'review_rejected')
+  cmd('error', ...failure, 'unknown')
+  cmd('error', ...failure, 'hard_blocker', '--revision', '0')
+  const warning = cmd(...failure, 'warning_degrade')
+  assert.equal(warning.order.stage, 'building')
+  assert.equal(warning.order.lastFailure.kind, 'warning_degrade')
+  const retry = [...failure, 'transient_retryable', '--event-id', 'timeout-1']
+  const first = cmd(...retry)
+  assert.equal(first.recommendation, 'auto_retry')
+  assert.equal(first.order.autoRetries, 1)
+  assert.equal(first.order.worktreeId, '/tmp/a')
+  assert.equal(first.order.reviewCount, 0)
+  const replay = cmd(...retry)
+  assert.equal(replay.duplicate, true)
+  assert.equal(replay.recommendation, undefined)
+  const paused = cmd(...failure, 'transient_retryable')
+  assert.equal(paused.recommendation, 'needs_you')
+  assert.equal(paused.order.stage, 'needs-you')
+  assert.equal(paused.order.consecutiveRejects, 0)
+  assert.equal(paused.order.needsYouCard.options.length, 3)
+  assert.equal(cmd('stage', 'resolve', id, '--action', 'rework').order.needsYouReason, 'takeover')
+  const resumed = cmd('stage', 'resolve', id, '--action', 'approve')
+  assert.equal(resumed.order.stage, 'building')
+  assert.equal(resumed.order.autoRetries, 1)
+  assert.equal(cmd('stage', 'submit', id, '--sha', 'ab12345').order.autoRetries, 0)
+  cmd('stage', 'bind', id, '--dispatch', 'ctx_review')
+  assert.equal(cmd(...failure, 'transient_retryable').recommendation, 'auto_retry')
+  cmd('stage', 'bind', id, '--dispatch', 'ctx_new')
+  const review = ['stage', 'review', id, '--verdict', 'pass', '--summary', 'ok', '--dispatch']
+  cmd('error', ...review, 'ctx_review')
+  assert.equal(cmd(...review, 'ctx_new').order.autoRetries, 0)
+  const blocked = cmd(...failure, 'hard_blocker').order
+  assert.equal(blocked.lastFailure.recoverable, false)
+  assert.equal(blocked.stage, 'needs-you')
+  assert.equal(cmd('stage', 'needs-you-cmd', id).options.length, 2)
+  cmd('error', 'stage', 'resolve', id, '--action', 'rework')
+  const fixed = cmd('stage', 'resolve', id, '--action', 'approve').order
+  assert.equal(fixed.stage, 'proving')
+  assert.equal(fixed.reviewedSha, 'ab12345')
+  assert.equal(fixed.approvedSha, undefined)
+  const rejected = cmd('stage', 'accept', id, '--verdict', 'reject', '--summary', 'fix').order
+  assert.equal(rejected.lastFailure.kind, 'review_rejected')
+  assert.equal(rejected.consecutiveRejects, 1)
+  cmd('stage', 'start', id, ...start)
+  cmd('config', 'set', '--max-auto-retries', '0')
+  const frozen = cmd(...failure, 'transient_retryable').order
+  assert.equal(frozen.stage, 'needs-you')
+  assert.equal(frozen.consecutiveRejects, 1)
+  assert.equal(frozen.autoRetries, 0)
+  assert.ok(cmd('stage', 'resolve', id, '--action', 'cancel').order.cancelledAt)
+})
+
+test('CLI reconcile only reads verified host inventories and never treats a failed lookup as absence', t => {
+  const file = directory(t)
+  const cmd = client(file)
+  const id = cmd('order', 'add', '--title', 'Inspect').order.id
+  cmd('stage', 'start', id, '--role', 'developer', '--difficulty', 'easy',
+    '--dispatch', 'ctx_gone', '--worktree', '/tmp/gone')
+  const before = readFileSync(file, 'utf8')
+  const cli = join(file, '..', 'mock-orca')
+  writeFileSync(cli, `#!/usr/bin/env node
+const truncated = !!process.env.INCOMPLETE
+const result = process.argv[2] === 'worktree'
+  ? { worktrees: [], truncated } : { workers: [], truncated }
+console.log(JSON.stringify({ok:true, result}))
+`, { mode: 0o700 })
+  for (const incomplete of ['', 'yes']) {
+    const res = spawnSync(process.execPath, [ctl, 'reconcile', '--json'], {
+      env: { ...env(file), ORCA_CLI_COMMAND: cli, INCOMPLETE: incomplete }, encoding: 'utf8'
+    })
+    assert.equal(res.status, 0, res.stdout)
+    const data = JSON.parse(res.stdout)
+    assert.deepEqual(data.anomalies, incomplete ? [] : [
+      { orderId: id, kind: 'stale_dispatch' }, { orderId: id, kind: 'missing_worktree' }
+    ])
+    assert.equal(data.incomplete.workers, !!incomplete)
+    assert.equal(data.incomplete.workspaces, !!incomplete)
+    assert.equal(readFileSync(file, 'utf8'), before)
+  }
+})

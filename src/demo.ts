@@ -23,6 +23,7 @@ export const demoSpaces: HostResult<'workspace.list'>['workspaces'] = [
 // Exercise real transitions while keeping the entire demo in worker memory.
 export function demoState(now = Date.now(), locale: Locale = 'zh'): FactoryState {
   const config = defaultConfig()
+  config.maxConcurrency = 4
   config.mergePolicy = 'auto-merge-after-review'
   config.roles.developer = roleConfig({
     agent: 'antigravity',
@@ -134,6 +135,7 @@ export function translateDemo(state: FactoryState, locale: Locale) {
       const translated = {
         ...order,
         title: sample.title,
+        ...(order.lastFailure?.kind === 'review_rejected' && { lastFailure: { ...order.lastFailure, summary: sample.lastFailure!.summary } }),
         history: order.history.map((entry, index) => {
           const initial = sample.history[index]
           return initial?.action === entry.action ? { ...entry, summary: initial.summary } : entry

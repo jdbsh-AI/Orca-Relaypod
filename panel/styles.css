@@ -72,6 +72,7 @@ header {
   border-bottom: 1px solid var(--line); box-shadow: 0 4px 12px #0001;
 }
 header:empty { display: none }
+header [hidden] { display: none }
 .brand { gap: 8px }
 .metrics, .modes, nav { display: grid; gap: 5px; margin-top: 8px }
 .metrics { grid-template-columns: 1fr 1.2fr 1fr }
@@ -374,3 +375,13 @@ nav button, .metrics button, .switch button, .role-toggle strong, .hub .jump { w
 :root:not(:lang(zh)) :is(.onboarding > button, .focus-notice button) {
   display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
+
+.quota { display: block; text-align: right; padding: 5px 4px 0; font-variant-numeric: tabular-nums }
+.policy-limit { display: grid; grid-template-columns: 1fr 52px; align-items: center; gap: 6px }
+.steerable { position: relative }
+.steerable .thread { padding-right: 54px; min-height: 40px }
+.steer { position: absolute; right: 6px; top: 6px; padding: 3px 6px; min-height: 26px; background: var(--card) }
+.steer-editor input { flex: 1; font-size: 12px }
+.anomalies { border-color: var(--amber); margin-top: 9px }
+.anomalies .row { flex-wrap: wrap }
+.anomalies button { flex: 1 0 auto; white-space: nowrap }

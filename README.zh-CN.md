@@ -3,8 +3,8 @@
 <h1 align="center"><img src="docs/brand-logo-color.svg" width="52" alt=""> Relaypod</h1>
 
 <p align="center">
-  <img alt="v1.0.0" src="https://img.shields.io/badge/version-v1.0.0-e96813">
-  <img alt="Orca Plugin" src="https://img.shields.io/badge/Orca-Plugin-253450">
+  <img alt="v1.1.0" src="https://img.shields.io/badge/version-v1.1.0-e96813">
+  <a href="https://onorca.dev/plugins/jdbsh-ai/orca-relaypod"><img alt="在 Orca 社区插件市场查看 Relaypod" src="https://img.shields.io/badge/Orca-Community_Plugins-253450"></a>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/MIT-License-137966"></a>
   <img alt="Node 24 Zero-Dep" src="https://img.shields.io/badge/Node_24-Zero--Dep-416345">
 </p>
@@ -12,6 +12,16 @@
 ![五个角色依次完成调度、规划、开发、盲审打回、原树重修与精确 SHA 验收](docs/workflow-demo.gif)
 
 **从第一条需求，到你批准的那一次提交。** Relaypod 把 Orca Bot、执行任务的 Worker 和各自的 Git Worktree 放进同一个侧栏。展开角色就能找到对应线程，查看审查为何打回，决定下一步是否交付。
+
+## v1.1.0 新功能
+
+- **顶栏瞬切。** 刷新时顶栏始终保留，数据还在加载时，第一次点击就能切换标签页。
+- **按故障类型恢复。** 临时卡死默认每阶段原树重试一次。只有审查或验收打回才计入熔断轮次。缺凭证、配置错误及未知异常直接转入「待你确认」，非关键超时仅记录警告。
+- **并行配额。** 在配置页设置最大并行 Worker 数（1–6，默认 2）和自动重试次数（0–3，默认 1，0 表示关闭）。总览显示占用，`mise --json` 列出上限、已用和可用名额。执行中的工单在阶段交接时保留一个名额。
+- **在线纠偏。** 在总览展开正在运行的 Bot Worker，输入指令后按 Enter 发送，Esc 收起。发送前重新核对派单和配对主机，保留原线程上下文。
+- **工单对账。** 本机工作树消失或 Worker 停止后未回执时，流水线顶部显示提醒。核对后可转入「待你确认」或重置回「待规划」。重置解除绑定并保留历史。`reconcile --json` 仅读取本机账本与宿主清单，远端 Bot 沿用原生 Item。
+
+旧版 v1 账本自动使用新默认值。升级插件后，为各工作流 Bot 同步调度规程。调度者按 `stage fail` 的建议执行恢复，并用 `stage bind` 登记替补、审查和验收派单。
 
 ## 命名含义
 
@@ -54,7 +64,13 @@
 
 ## 安装与上手
 
-准备 **Orca 1.4.291 或更高版本**和 **Node 24**。在 [Orca 社区插件市场](https://onorca.dev/plugins) 搜索 **Relaypod**，也可从 GitHub 安装。
+准备好 **Orca 1.4.291 或更高版本**和 **Node 24**，打开 [Orca 社区插件市场中的 Relaypod 页面](https://onorca.dev/plugins/jdbsh-ai/orca-relaypod)。
+
+将以下链接粘贴到浏览器地址栏并按回车，即可在 Orca 桌面端打开 Relaypod。
+
+`orca://plugins/jdbsh-ai.relaypod?catalog=community`
+
+也可以用 CLI 从 GitHub 安装。
 
 ```sh
 orca plugin install https://github.com/jdbsh-AI/Orca-Relaypod
@@ -109,6 +125,8 @@ Orca HTML panel ↔ worker.ts ↔ src/core/ ↔ state.json ↔ src/cli/factory-c
   export RELAYPOD_STATE_FILE="$(mktemp -d)/orders.json"
   CTL=src/cli/factory-ctl.mjs
   node "$CTL" init --json
+  node "$CTL" config set --max-concurrency 2 --max-auto-retries 1 --json
+  node "$CTL" mise --json
   node "$CTL" order add --title 'Keep keyboard focus after refresh' --difficulty medium --json
   node "$CTL" order list --json
   node "$CTL" status --json
@@ -121,4 +139,4 @@ CLI 工单库优先级为 `RELAYPOD_STATE_FILE` → `ORCA_FACTORY_STATE_FILE` �
 
 ## 许可与致谢
 
-[MIT 许可](LICENSE) · Relaypod 贡献者。感谢 Lauren Tan 的 [Noodle](https://github.com/poteto/noodle/blob/main/LICENSE)（MIT）与 Orca 社区。详见 [v1.0.0 验收记录](docs/verification.md)。
+[MIT 许可](LICENSE) · Relaypod 贡献者。感谢 Lauren Tan 的 [Noodle](https://github.com/poteto/noodle/blob/main/LICENSE)（MIT）与 Orca 社区。详见 [v1.1.0 验收记录](docs/verification.md)。

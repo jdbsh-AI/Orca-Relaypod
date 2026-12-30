@@ -2,6 +2,21 @@
 // Each row is [zh, en, ja]. Keep frame code dependency-free for Orca and file previews.
 const RelaypodI18n = (() => {
   const messages = {
+    quota: ["并行 Worker · {active}/{limit}", "Workers · {active}/{limit}", "並列ワーカー · {active}/{limit}"],
+    maxConcurrency: ["最大并行 Worker 数（1–6）", "Parallel Workers (1–6)", "最大並列ワーカー数（1～6）"],
+    maxAutoRetries: ["临时卡死自动重试上限（0–3）", "Retries per stage (0–3)", "一時障害の自動再試行（0～3）"],
+    costHint: ["并行和重试会增加用量。设为 0 可关闭自动重试。", "Parallel work and retries can cost more. Set retries to 0 to turn them off.", "並列実行と再試行で利用量が増えます。0 で自動再試行を無効にできます。"],
+    steer: ["纠偏", "Steer", "指示"],
+    steerHint: ["向此 Worker 补充指令", "Guide this Worker", "ワーカーに指示を追加"],
+    steerDemo: ["演示期间无法发送指令", "Steering is disabled in the demo.", "デモでは指示を送信できません。"],
+    steerSent: ["纠偏指令已发送", "Instruction sent.", "指示を送信しました。"],
+    steerSend: ["发送", "Send", "送信"],
+    reconcileTitle: ["对账异常提醒", "Tasks to check", "要確認のタスク"],
+    stale_dispatch: ["Worker 已停止，尚无回执", "Worker inactive, no receipt", "ワーカー停止、結果未受信"],
+    missing_worktree: ["本机工作树已不在清单中", "Local worktree missing", "ローカルの Worktree が見つかりません"],
+    freezeOrder: ["转入待你确认", "Move to Needs you", "要確認に移動"],
+    resetOrder: ["重置回待规划", "Reset to Planned", "計画待ちに戻す"],
+    resetHint: ["重置仅解除绑定，保留历史。请先核对是否仍有 Worker 运行。", "Reset unlinks the task and keeps its history. Check for running Workers first.", "リセットは関連付けを解除し、履歴を残します。先に稼働中のワーカーを確認してください。"],
     board: ["Relaypod 看板", "Relaypod board", "Relaypod ボード"],
     loading: ["正在读取工单…", "Loading tasks…", "タスクを読み込み中…"],
     scheduler: ["调度", "Scheduler", "スケジューラ"],

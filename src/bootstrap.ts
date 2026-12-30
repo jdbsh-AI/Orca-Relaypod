@@ -136,7 +136,7 @@ export function remoteTarget(botId: string, home = homedir()) {
 }
 
 export function remotePolicy(config: FactoryConfig) {
-  const { mode, mergePolicy, maxReviewRounds, roles } = config
+  const { mode, mergePolicy, maxReviewRounds, maxConcurrency, maxAutoRetries, roles } = config
   const workers = Object.fromEntries(
     (['planner', 'developer', 'reviewer', 'acceptance'] as const).map((role) => {
       const { agent, model, effortMap } = roles[role]
@@ -156,11 +156,12 @@ export function remotePolicy(config: FactoryConfig) {
     'Webhook 仅 source=relaypod。intent=wake 查在途。create 按 orderId(UUID v4) 去重，title≤240 字（可含 [项目]），difficulty=easy|medium|hard，highRisk 布尔只能升级风险。核验获准仓库，歧义先询问。item add 后描述永久保留独立行 [relaypod-order:原始UUID]。',
     'resolve 按 orderId 去重，核实正整数 itemNumber 仍为同一 Needs you，action=approve|rework|cancel，note≤300 字。优先原生答复，冲突待确认。重修回开发，取消经授权 item cancel，批准不得越过审验或高风险闸门。',
     '每步更新描述唯一标记 [relaypod:v1 stage=reviewing difficulty=medium round=1/3 highRisk=0 sha=abcdef0 worktree=feature-42]。stage=planned|building|reviewing|verifying|needs_you|merging|merged|cancelled，round=连续打回数/上限，未知 sha、worktree 省略。worker-start --item 关联角色，按下方 agent/model/effortMap 派单，null 省略，不可用先问。worker-show 核验结果。',
+    '规划、开发、审查、验收和重试共用 maxConcurrency。派前核对在途派单，满额或不明不派。transient_retryable 同阶段同树自动重试最多 maxAutoRetries 次，按派单去重并独立记账，耗尽转 Needs you（重试一次、人工接管、取消）。仅 review_rejected 增加 round。hard_blocker 含未知错误直接 Needs you（已修复继续、取消）。warning_degrade 仅记录。',
     '1 planner 明确验收、范围、风险、基线。半自动 semi-auto 每阶段请业主确认。高风险（鉴权、计费、迁移、删除等）操作前强制 Needs you，用 item set --status needs-you --comment 配 --ask 和 --option。桌面或手机答复后同步状态。',
     '2 developer 独立 Worktree 分支开发和测试，记录完整候选 SHA 与证据，禁止直推主分支。3 reviewer 新 Worker 独立盲审同一 SHA，不提供开发结论。4 acceptance 独立复验同一 SHA，打回重修，连续达到 maxReviewRounds（默认 3 轮）立即熔断转 Needs you。重置后仍须重新审验。',
     '5 manual-pr 留 PR 由业主合并。仅 auto 且 auto-merge-after-review 且已授权、双通过才能按仓库串行合并精确 SHA。高风险合并必须另有针对该 SHA 的原生业主批准，Webhook 不能替代。候选或基线变化须重新审验和批准。核实结果后 item done。'
   ].join('\n')
-  return [rules, JSON.stringify({ mode, mergePolicy, maxReviewRounds, roles: workers })].join('\n')
+  return [rules, JSON.stringify({ mode, mergePolicy, maxReviewRounds, maxConcurrency, maxAutoRetries, roles: workers })].join('\n')
 }
 
 export function createBootstrapBridge(query = queryLocalCli, environment?: string) {

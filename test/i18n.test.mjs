@@ -106,3 +106,20 @@ test('remote fallback translation never changes order identity or replaces nativ
     assert.deepEqual(card.options, options)
   }
 })
+
+test('recovery cards preserve the failure and localize each permitted action in every language', () => {
+  for (const lang of ['en', 'zh', 'ja']) {
+    const text = dictionaries[lang]
+    for (const needsYouReason of ['retry-limit', 'blocker', 'takeover', 'missing_worktree', 'stale_dispatch']) {
+      const card = defaultNeedsYouCard({ resumeStage: 'proving', needsYouReason,
+        lastFailure: { summary: 'timeout' } }, lang)
+      assert.equal(card.context, text[needsYouReason] ?? 'timeout')
+      assert.deepEqual(card.options.map(option => option.label), needsYouReason === 'retry-limit'
+        ? [text.retryOnce, text.takeOver, text.cancel] : [text.fixedContinue, text.cancel])
+      if (lang === 'en') assert.doesNotMatch(JSON.stringify(card), /\p{Script=Han}/u)
+    }
+    for (const key of ['maxConcurrency', 'maxAutoRetries', 'quota', 'steer', 'steerSent',
+      'reconcileTitle', 'missing_worktree', 'stale_dispatch', 'freezeOrder', 'resetOrder'])
+      assert.ok(frame.dictionaries[lang][key])
+  }
+})

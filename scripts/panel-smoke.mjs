@@ -47,6 +47,7 @@ const workspaces = [space]
 const events = {}
 const secrets = new Map()
 const deliveries = []
+const instructions = []
 const github = {
   connected: false,
   managedAutomation: null,
@@ -97,6 +98,10 @@ const stop = await install(
   host,
   {
     queryCli: async (args) => {
+      if (args[1] === 'send') {
+        instructions.push(args)
+        return { ok: true, result: { messageId: 'msg_1' } }
+      }
       if (args.includes('--environment')) {
         assert.equal(args[args.indexOf('--environment') + 1], 'Remote Host <img>')
         if (args[0] === 'webhooks')
@@ -220,6 +225,12 @@ try {
       environment: remote ? 'Remote Host' : null, serverName: remote ? 'Remote Host' : null }
     return {
       ...result, demo: false, bots: [bot], focusedBot: bot,
+      ...(attached && {
+        anomalies: [{ orderId: '5020', kind: 'stale_dispatch' }, { orderId: '5021', kind: 'missing_worktree' }],
+        roleThreads: { ...result.roleThreads, reviewer: [
+          { kind: 'worker', title: 'Review', state: 'working', dispatchId: 'ctx_review' }
+        ] }
+      }),
       config: { ...result.config, attachedBot: { botId: attached ? bot.id : 'prev', name: 'Project', mode: 'workflow' } },
       bootstrap: { ...bot, botId: bot.id, workflowBound: attached, skillStatus: 'current', automation: { exists: true } },
       githubStatus: { ...github, connected: true }
@@ -478,6 +489,20 @@ try {
             await p.locator('#bot details').evaluateAll(nodes => nodes.forEach(n => { n.open = true }))
           } else assert.equal(await p.locator('main.guide').count(), 1)
           await layout(view, tag, lang, theme, width)
+          if (view === 'connected') {
+            await tab('loop')
+            assert.equal(await p.locator('.anomalies button').count(), 4)
+            await layout('reconcile', tag, lang, theme, width)
+            await tab('map')
+            await click('.role-toggle[data-value=reviewer]')
+            await click('#threads-reviewer [data-action=steer]')
+            await p.fill('[name=steer]', '<img src=x> ' + 'x'.repeat(150))
+            await p.evaluate(() => refresh(true))
+            assert.equal(await p.locator('img').count(), 0)
+            assert.equal((await p.inputValue('[name=steer]')).length, 162)
+            await layout('steer', tag, lang, theme, width)
+            await p.locator('[name=steer]').press('Escape')
+          }
           if (view === 'guide') {
             await click('[data-action=preview]')
             await p.waitForFunction(() => !busy && document.querySelector('.focus-notice'))
@@ -491,7 +516,7 @@ try {
         await tab('map')
       }
     }
-    console.log(tag, '→', lang, 'DPR', deviceScaleFactor, 'Map/Loop/Config/dialog/local + remote guide/preview/connected, light + dark, 300/320/380 PASS')
+    console.log(tag, '→', lang, 'DPR', deviceScaleFactor, 'Map/Loop/Config/dialog/local + remote guide/preview/connected/steer/reconcile, light + dark, 300/320/380 PASS')
   }
   // Switch languages while editing. No submit, setting change or live webhook is needed.
   await tab('loop')
@@ -931,6 +956,17 @@ try {
   await p.setViewportSize({ width: 320, height: 750 })
   await tab('map')
   await click('.role-toggle[data-value=reviewer]')
+  await click('#threads-reviewer [data-action=steer]')
+  await p.fill('[name=steer]', 'Draft')
+  await p.keyboard.press('Escape')
+  assert.equal(await p.locator('[name=steer]').count(), 0)
+  await click('#threads-reviewer [data-action=steer]')
+  await p.fill('[name=steer]', 'Check logs')
+  await p.keyboard.press('Enter')
+  await p.waitForSelector('#toast:has-text("纠偏指令已发送")')
+  assert.equal(await p.locator('[name=steer]').count(), 0)
+  assert.deepEqual(instructions, [['orchestration', 'send', '--to', 'dispatch:ctx_review',
+    '--subject', 'Relaypod Steer', '--body', 'Check logs', '--json']])
   await click('#threads-reviewer .thread')
   await p.waitForSelector('#toast:has-text("已切换至对应线程")')
   await click('#threads-reviewer [data-action=role]')

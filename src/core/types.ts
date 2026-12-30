@@ -61,12 +61,20 @@ export interface GithubIntakeConfig {
   fromAuthor: string | null
   automationId: string | null
 }
+export const failureKinds = ['transient_retryable', 'review_rejected', 'hard_blocker', 'warning_degrade'] as const
+export type FailureKind = (typeof failureKinds)[number]
+export type ReconcileAnomaly = {
+  orderId: string
+  kind: 'stale_dispatch' | 'missing_worktree'
+}
 export type FactoryConfig = {
   attachedBot?: AttachedBot
   githubIntake?: GithubIntakeConfig
   mode: Mode
   mergePolicy: MergePolicy
   maxReviewRounds: number
+  maxConcurrency: number
+  maxAutoRetries: number
   roles: Record<Role, RoleModelConfig>
 }
 export type EffortRoute = {
@@ -79,7 +87,11 @@ export type StageRecord = {
   stage: Stage
   role: Role | 'owner'
   summary: string
+  failureKind?: FailureKind
   action:
+    | 'bind'
+    | 'fail'
+    | 'reconcile'
     | 'adopt'
     | 'create'
     | 'start'
@@ -141,9 +153,12 @@ export type WorkOrder = {
   updatedAt: string
   history: StageRecord[]
   reviews: ReviewRoundRecord[]
+  autoRetries?: number
+  lastFailure?: { at: string; kind: FailureKind; summary: string; recoverable: boolean } | null
+  resumeStage?: 'planned' | 'building' | 'proving'
   consecutiveRejects: number
   circuitBroken: boolean
-  needsYouReason?: 'high-risk' | 'manual-pr' | 'circuit-broken'
+  needsYouReason?: 'high-risk' | 'manual-pr' | 'circuit-broken' | 'retry-limit' | 'blocker' | 'takeover' | ReconcileAnomaly['kind']
   needsYouCard?: NeedsYouCard
   retryPath?: 'A' | 'B' | null
   suggestedDifficulty?: Difficulty | null
