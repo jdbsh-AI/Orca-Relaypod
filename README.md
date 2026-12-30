@@ -3,7 +3,6 @@
 <h1 align="center"><img src="docs/brand-logo-color.svg" width="52" alt=""> Relaypod</h1>
 
 <p align="center">
-  <img alt="v1.1.0" src="https://img.shields.io/badge/version-v1.1.0-e96813">
   <a href="https://onorca.dev/plugins/jdbsh-ai/orca-relaypod"><img alt="Relaypod on Orca Community Plugins" src="https://img.shields.io/badge/Orca-Community_Plugins-253450"></a>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/MIT-License-137966"></a>
   <img alt="Node 24 Zero-Dep" src="https://img.shields.io/badge/Node_24-Zero--Dep-416345">
@@ -13,15 +12,27 @@
 
 **Follow a change from the first request to the exact commit you approved.** Relaypod puts your Orca Bot, its Workers and their Git Worktrees in one sidebar. Open a role to find its thread, see why a review failed, or decide whether a change can ship.
 
-## New in v1.1.0
+## Core features
 
-- **Instant tab switching.** The top bar stays in place during refreshes, so the first click switches tabs even while data is loading.
-- **Recovery by failure type.** A stall can retry once per stage on the same Worktree. Only review or acceptance rejections count toward the review limit. Missing credentials, configuration errors and unknown failures go straight to **Needs you**. A noncritical timeout records a warning.
-- **Worker limits.** Config defaults to two parallel Workers (1–6) and one automatic retry (0–3). Set retries to zero to disable them. Map shows slots in use. `mise --json` reports the limit, active and available slots. An executing order keeps its slot through handoff.
+Switch between **Map**, **Loop** and **Config** with one click. The top bar stays in place while the sidebar refreshes.
+
+- **Map** shows five illustrated robots with role-specific tools. Active roles animate, respecting reduced motion. Expand a role to find running threads or select an existing Worktree to track it.
 - **Steer.** Expand a running Bot Worker in Map to send a short instruction without restarting the thread. Enter sends and Esc closes. The Worker and paired host are checked again before delivery.
-- **Reconciliation.** Loop flags missing local Worktrees and dispatches that stopped before reporting back. Check the evidence, then move the task to **Needs you** or **Planned**. A reset releases the bindings and retains history. `reconcile --json` only reads the local ledger and host inventories. Paired Bots keep their native Items.
+- **Loop** groups tasks by stage and puts decisions first. Linked **Needs you** cards sync both ways with Orca on desktop and mobile. The Bot reconciles answers on wake. The first successful answer wins.
+- **Four recovery paths.** By default, Relaypod retries a stalled task once per stage in the same Worktree. Only review or acceptance rejections count toward the review limit. Missing credentials, configuration errors and unknown failures go straight to **Needs you**. A noncritical timeout records a warning.
+- **Stalled orders.** Loop flags missing local Worktrees and dispatches that stopped before reporting back. Check the evidence, then move the task to **Needs you** or **Planned**. A reset releases the bindings and retains history. `reconcile --json` only reads the local ledger and host inventories. Paired Bots keep their native Items.
+- **Config** follows the scheduler Bot’s model. Set a model for each of the other four roles, a fixed effort for planning and acceptance, and difficulty-based effort for development and review.
+- **Worker limits.** In Config, choose how many Workers can run in parallel (1–6, default 2) and how often to retry each stage (0–3, default 1). Set retries to zero to disable them. Map shows slots in use. `mise --json` reports the limit, active and available slots. An executing order keeps its slot through handoff.
+- **Merge heatmap** starts at **7d**. Click the card or range pill, or press Enter or Space, to cycle **7d → 30d → All → Today**. The range survives refresh. Hover for precise dates and counts. Today has six four-hour slots, the month has 30 daily cells, and All covers the full history in 12 intervals. Color intensity is relative to the busiest interval in each view.
+- **Language and theme** follow Orca. The panel, status and notifications support English, 简体中文 and 日本語, with English as the fallback. Both light and dark themes are supported.
 
-Existing v1 ledgers load with the new defaults. After updating the plugin, sync the scheduler instructions for each workflow Bot. The scheduler acts on `stage fail` recommendations and records replacement, review and acceptance dispatches with `stage bind`.
+### Gallery
+
+The actual HTML panel running against a simulated host with demo data. Select an image to enlarge it.
+
+| Map · Dark | Map · Light | Loop · Dark | Loop · Light |
+| --- | --- | --- | --- |
+| [![Map · Dark](docs/map.png)](docs/map.png) | [![Map · Light](docs/map-light.png)](docs/map-light.png) | [![Loop · Dark](docs/loop.png)](docs/loop.png) | [![Loop · Light](docs/loop-light.png)](docs/loop-light.png) |
 
 ## What "Relaypod" means
 
@@ -45,22 +56,6 @@ Lauren Tan’s [**poteto/noodle**](https://github.com/poteto/noodle) inspired th
 Three consecutive rejections by default (configurable from 1 to 10) open **Needs you**. A reset permits another attempt. The revised commit still needs both checks. Changes tagged `auth`, `billing`, `migration`, `migrations` or `high-risk` always require human approval.
 
 Before delivery the Bot checks the real PR, CI and full commit IDs. **`HEAD === approvedSha === reviewedSha === candidateSha`** must hold at the queue head. If the candidate changes, review and acceptance start again. The CLI records verified delivery. Git and your repository’s merge process perform the merge.
-
-## Explore the sidebar
-
-- **Map** shows five illustrated robots with role-specific tools. Active roles animate, respecting reduced motion. Expand a role to find running threads or select an existing Worktree to track it.
-- **Merge heatmap** starts at **7d**. Click the card or range pill, or press Enter or Space, to cycle **7d → 30d → All → Today**. The range survives refresh. Hover for precise dates and counts. Today has six four-hour slots, the month has 30 daily cells, and All covers the full history in 12 intervals. Color intensity is relative to the busiest interval in each view.
-- **Loop** groups tasks by stage and puts decisions first. Linked **Needs you** cards sync both ways with Orca on desktop and mobile. The Bot reconciles answers on wake. The first successful answer wins.
-- **Config** follows the scheduler Bot’s model. Set a model for each of the other four roles, a fixed effort for planning and acceptance, and difficulty-based effort for development and review.
-- **Language and theme** follow Orca. The panel, status and notifications support English, 简体中文 and 日本語, with English as the fallback. Both light and dark themes are supported.
-
-### Gallery
-
-The actual HTML panel running against a simulated host with demo data. Select an image to enlarge it.
-
-| Map · Dark | Map · Light | Loop · Dark | Loop · Light |
-| --- | --- | --- | --- |
-| [![Map · Dark](docs/map.png)](docs/map.png) | [![Map · Light](docs/map-light.png)](docs/map-light.png) | [![Loop · Dark](docs/loop.png)](docs/loop.png) | [![Loop · Light](docs/loop-light.png)](docs/loop-light.png) |
 
 ## Install and try it
 
@@ -139,4 +134,4 @@ Store precedence is `RELAYPOD_STATE_FILE` → `ORCA_FACTORY_STATE_FILE` → `--s
 
 ## License and credits
 
-[MIT License](LICENSE) · Relaypod contributors. Thanks to Lauren Tan for [Noodle](https://github.com/poteto/noodle/blob/main/LICENSE) (MIT) and to the Orca community. See the [v1.1.0 verification notes](docs/verification.md).
+[MIT License](LICENSE) · Relaypod contributors. Thanks to Lauren Tan for [Noodle](https://github.com/poteto/noodle/blob/main/LICENSE) (MIT) and to the Orca community. See the [verification notes](docs/verification.md).

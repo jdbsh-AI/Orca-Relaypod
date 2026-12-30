@@ -3,7 +3,6 @@
 <h1 align="center"><img src="docs/brand-logo-color.svg" width="52" alt=""> Relaypod</h1>
 
 <p align="center">
-  <img alt="v1.1.0" src="https://img.shields.io/badge/version-v1.1.0-e96813">
   <a href="https://onorca.dev/plugins/jdbsh-ai/orca-relaypod"><img alt="在 Orca 社区插件市场查看 Relaypod" src="https://img.shields.io/badge/Orca-Community_Plugins-253450"></a>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/MIT-License-137966"></a>
   <img alt="Node 24 Zero-Dep" src="https://img.shields.io/badge/Node_24-Zero--Dep-416345">
@@ -13,15 +12,27 @@
 
 **从第一条需求，到你批准的那一次提交。** Relaypod 把 Orca Bot、执行任务的 Worker 和各自的 Git Worktree 放进同一个侧栏。展开角色就能找到对应线程，查看审查为何打回，决定下一步是否交付。
 
-## v1.1.0 新功能
+## 核心特性
 
-- **顶栏瞬切。** 刷新时顶栏始终保留，数据还在加载时，第一次点击就能切换标签页。
-- **按故障类型恢复。** 临时卡死默认每阶段原树重试一次。只有审查或验收打回才计入熔断轮次。缺凭证、配置错误及未知异常直接转入「待你确认」，非关键超时仅记录警告。
-- **并行配额。** 在配置页设置最大并行 Worker 数（1–6，默认 2）和自动重试次数（0–3，默认 1，0 表示关闭）。总览显示占用，`mise --json` 列出上限、已用和可用名额。执行中的工单在阶段交接时保留一个名额。
+刷新期间顶栏始终可用。即使数据还在加载，点击一次就能在**总览**、**流水线**和**配置**之间切换。
+
+- **总览（Map）** 用五个带职业装备的机器人贴纸表示角色。工作时有多帧动效，遵循系统的「减少动态效果」设置。展开角色可跳转线程，也可直接纳管已有 Worktree。
 - **在线纠偏。** 在总览展开正在运行的 Bot Worker，输入指令后按 Enter 发送，Esc 收起。发送前重新核对派单和配对主机，保留原线程上下文。
-- **工单对账。** 本机工作树消失或 Worker 停止后未回执时，流水线顶部显示提醒。核对后可转入「待你确认」或重置回「待规划」。重置解除绑定并保留历史。`reconcile --json` 仅读取本机账本与宿主清单，远端 Bot 沿用原生 Item。
+- **流水线（Loop）** 按阶段归类，优先展示待决事项。已关联的原生 **Needs you** 决策卡支持侧栏、桌面和手机双向同步。Bot 唤醒后对账，以首次成功写入的答复为准。
+- **四类故障分别处理。** 任务临时卡住时，默认在同一 Worktree 中每阶段重试一次。只有审查或验收打回才计入熔断轮次。缺凭证、配置错误及未知异常直接转入「待你确认」，非关键超时仅记录警告。
+- **僵死工单对账。** 本机工作树消失或 Worker 停止后未回执时，流水线顶部显示提醒。核对后可转入「待你确认」或重置回「待规划」。重置解除绑定并保留历史。`reconcile --json` 仅读取本机账本与宿主清单，远端 Bot 沿用原生 Item。
+- **配置（Config）** 中调度角色跟随当前 Bot。其余四个角色可分别选模型，规划和验收各设一个固定推理深度，开发和审查按难度分档。
+- **并发上限。** 在配置页设置最大并行 Worker 数（1–6，默认 2）和自动重试次数（0–3，默认 1，0 表示关闭）。总览显示占用，`mise --json` 列出上限、已用和可用名额。执行中的工单在阶段交接时保留一个名额。
+- **合并热力格** 默认显示近 7 天。点击卡片、右上角胶囊，或按 Enter / 空格，依次切换 **7 天 → 30 天 → 全部 → 今天**，刷新后保留选择。今天分六个 4 小时时段，30 天逐日显示，全部历史分为 12 个区间。颜色深浅反映当前范围内的相对合并量，悬停可看日期和数量。
+- **语言与外观** 跟随 Orca。面板、状态栏和通知支持 English、简体中文和日本語，其他语言回退到英语。深浅主题随宿主切换。
 
-旧版 v1 账本自动使用新默认值。升级插件后，为各工作流 Bot 同步调度规程。调度者按 `stage fail` 的建议执行恢复，并用 `stage bind` 登记替补、审查和验收派单。
+### 界面预览
+
+下图由真实 HTML 面板在模拟宿主中使用演示数据渲染。点击图片可查看大图。
+
+| Map · 深色 | Map · 浅色 | Loop · 深色 | Loop · 浅色 |
+| --- | --- | --- | --- |
+| [![Map · 深色](docs/map.png)](docs/map.png) | [![Map · 浅色](docs/map-light.png)](docs/map-light.png) | [![Loop · 深色](docs/loop.png)](docs/loop.png) | [![Loop · 浅色](docs/loop-light.png)](docs/loop-light.png) |
 
 ## 命名含义
 
@@ -45,22 +56,6 @@
 默认连续打回 3 轮就熔断，转入「待你确认」（Needs you），上限可设为 1 至 10 轮。重置只允许重新尝试，新提交仍要重新审查和验收。带有 `auth`、`billing`、`migration`、`migrations` 或 `high-risk` 标签的改动始终需要人工审批。
 
 交付前，Bot 核对真实 PR、CI 和完整提交号。只有队首满足 **`HEAD === approvedSha === reviewedSha === candidateSha`** 才能交付。候选变更后必须重新审验。实际合并由项目的 Git 或 PR 流程完成，CLI 只登记已经核实的交付结果。
-
-## 侧栏能做什么
-
-- **总览（Map）** 用五个带职业装备的机器人贴纸表示角色。工作时有多帧动效，遵循系统的「减少动态效果」设置。展开角色可跳转线程，也可直接纳管已有 Worktree。
-- **合并热力格** 默认显示近 7 天。点击卡片、右上角胶囊，或按 Enter / 空格，依次切换 **7 天 → 30 天 → 全部 → 今天**，刷新后保留选择。今天分六个 4 小时时段，30 天逐日显示，全部历史分为 12 个区间。颜色深浅反映当前范围内的相对合并量，悬停可看日期和数量。
-- **流水线（Loop）** 按阶段归类，优先展示待决事项。已关联的原生 **Needs you** 决策卡支持侧栏、桌面和手机双向同步。Bot 唤醒后对账，以首次成功写入的答复为准。
-- **配置（Config）** 中调度角色跟随当前 Bot。其余四个角色可分别选模型，规划和验收各设一个固定推理深度，开发和审查按难度分档。
-- **语言与外观** 跟随 Orca。面板、状态栏和通知支持 English、简体中文和日本語，其他语言回退到英语。深浅主题随宿主切换。
-
-### 界面预览
-
-下图由真实 HTML 面板在模拟宿主中使用演示数据渲染。点击图片可查看大图。
-
-| Map · 深色 | Map · 浅色 | Loop · 深色 | Loop · 浅色 |
-| --- | --- | --- | --- |
-| [![Map · 深色](docs/map.png)](docs/map.png) | [![Map · 浅色](docs/map-light.png)](docs/map-light.png) | [![Loop · 深色](docs/loop.png)](docs/loop.png) | [![Loop · 浅色](docs/loop-light.png)](docs/loop-light.png) |
 
 ## 安装与上手
 
@@ -139,4 +134,4 @@ CLI 工单库优先级为 `RELAYPOD_STATE_FILE` → `ORCA_FACTORY_STATE_FILE` �
 
 ## 许可与致谢
 
-[MIT 许可](LICENSE) · Relaypod 贡献者。感谢 Lauren Tan 的 [Noodle](https://github.com/poteto/noodle/blob/main/LICENSE)（MIT）与 Orca 社区。详见 [v1.1.0 验收记录](docs/verification.md)。
+[MIT 许可](LICENSE) · Relaypod 贡献者。感谢 Lauren Tan 的 [Noodle](https://github.com/poteto/noodle/blob/main/LICENSE)（MIT）与 Orca 社区。详见 [验收记录](docs/verification.md)。
