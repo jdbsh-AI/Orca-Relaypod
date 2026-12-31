@@ -1,4 +1,4 @@
-# Relaypod v1.1.1 verification
+# Relaypod v1.2.0 verification
 
 The release candidate is a self-contained Orca plugin. The repository root contains the v2 manifest, MIT license, Worker, HTML panel, scheduler instructions and CLI. No build or npm install is required to run it.
 
@@ -6,12 +6,14 @@ The release candidate is a self-contained Orca plugin. The repository root conta
 
 | Check | Result |
 | --- | --- |
-| Node 24.24.0 tests | 148 passed, no failures or skips |
-| Orca test runner | 208 passed, including the 148 Node tests and 60 Worker tests. No failures or skips. |
+| Node 24.24.0 tests | 155 passed, no failures or skips |
+| Orca test runner | 217 passed, including the 155 Node tests and 62 Worker tests. No failures or skips. |
 | Orca types, validation, inspection and checks | Types generated. All three checks returned `valid: true` with no errors or reported warnings. |
 | TypeScript | TypeScript 5.9.3 passed `--strict --noEmit` with zero errors |
-| Release entry | Root-level version `1.1.1` from committed HEAD. The entry omits `sourcePath` and includes a 64-digit hexadecimal `contentHash` |
-| Packaging | Privacy keyword scan across all 37 tracked text files found no real host or Bot names, private project identifiers, personal paths or credentials. Git whitespace checks passed. |
+| Release entry | Root-level version `1.2.0` from committed HEAD. The entry omits `sourcePath` and includes a 64-digit hexadecimal `contentHash` |
+| Packaging | Privacy keyword scan across all 38 tracked text files found no real host or Bot names, private project identifiers, personal paths or credentials. Git whitespace checks passed. |
+
+The automated tests cover local and paired question cards, draft retention during polling, duplicate answers and the Webhook answer payload using simulated services. Live Bot sessions and external Webhook delivery were not exercised.
 
 Run `orca plugin release-entry . --json` on the release commit to reproduce the full hash. Editing this document changes the hashed content.
 

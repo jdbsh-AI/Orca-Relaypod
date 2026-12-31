@@ -210,13 +210,14 @@ function boardState(snapshot) {
     let stage = role === 'reviewer' || role === 'acceptance' ? 'proving' : 'building'
     if (task.status === 'needs_you') {
       stage = 'needs-you'
-      stats.needsYou++
     } else if (task.status === 'planned') {
       stage = 'planned'
       stats.planned++
     } else if (!waiting) stats.running++
     return { ...task, role, stage, waiting, working: !waiting && stage !== 'planned' }
   })
+  stats.needsYou = snapshot.orders.filter(o => !o.cancelledAt && o.stage === 'needs-you').length +
+    native.filter(t => t.stage === 'needs-you').length
   return { ...snapshot, native, stats }
 }
 
@@ -625,6 +626,101 @@ function mapView() {
 const decisionNotes = new Map()
 const canWakeScheduler = () =>
   !state.demo && state.config.attachedBot?.mode === 'workflow' && state.webhookConfigured
+// Keep drafts out of snapshots and storage. A version or link change is not a new question.
+const nativeDrafts = new Map()
+function nativeKey(q, event = q.eventId) {
+  const bot = state.config.attachedBot
+  return JSON.stringify([bot?.environment, bot?.botId, q.itemNumber, event])
+}
+function nativeQuestions(q) {
+  return q.decisions.length ? q.decisions : [{
+    question: q.gist && q.text !== q.gist ? q.text : '', replies: []
+  }]
+}
+function nativeDraft(q) {
+  const key = nativeKey(q)
+  if (!nativeDrafts.has(key)) nativeDrafts.set(key, {
+    answers: nativeQuestions(q).map(() => ({ choices: [], text: '' }))
+  })
+  return nativeDrafts.get(key)
+}
+function currentQuestion(id) {
+  return state.orders.find(o => o.id === id && o.stage === 'needs-you')?.nativeQuestion
+}
+const complete = d => d.answers.every(a => a.choices.length || a.text.trim())
+function copyAnswer(q, d) {
+  const lines = nativeQuestions(q).map((question, i) => {
+    const { choices, text } = d.answers[i]
+    const labels = choices.map(n => n + '. ' + question.replies[n - 1].label)
+    return [question.question, ...labels, text.trim()].filter(Boolean).join('\n')
+  })
+  return copyGuide(['[item:#' + q.itemNumber + ' event:' + q.eventId + ']', ...lines].join('\n\n'))
+}
+function nativeContext(q) {
+  if (q.gist || !q.decisions.length) return q.gist || q.text
+  // Keep prose and remove only repeated question/option lines from the CLI fallback.
+  return q.text.split('\n').filter(line => {
+    const value = line.trim().replace(/^(?:[-*•]|\d+[.):、])\s*/, '').replace(/^★\s*/, '')
+    return !q.decisions.some(d => value === d.question || d.replies.some(r =>
+      value === r.label || value.startsWith(r.label + ' | ') || value.startsWith(r.label + ' — ') ||
+      value.startsWith(r.label + ' ★') || value.startsWith(r.label + ' - ')))
+  }).join('\n').trim()
+}
+function nativeLink(link) {
+  const done = /^(done|completed|merged|success|succeeded|closed)$/i.test(link.state)
+  const failed = /^(failed|error|cancelled|canceled|abandoned)$/i.test(link.state)
+  const mark = done ? '✓' : failed ? '✕' : '●'
+  const tint = done ? 'green' : failed ? 'red' : 'blue'
+  const label = escapeText(link.title)
+  const content = `<span class="${tint}">${mark}</span><span class="ellipsis grow">${label}</span>`
+  const attrs = `class="native-link row" title="${escapeText([link.title, link.state].filter(Boolean).join(' · '))}"`
+  if (!state.demo && link.ref) {
+    for (const [role, threads] of Object.entries(state.roleThreads ?? {})) {
+      const index = threads.findIndex(t => t.kind === 'worker' && t.dispatchId === link.ref)
+      if (index >= 0) return `<button ${attrs} data-action="focus" data-value="${escapeText(role)}" data-id="${index}">${content}${icon('arrow', 12)}</button>`
+    }
+  }
+  return `<div ${attrs}>${content}</div>`
+}
+function nativeTicket(o) {
+  const e = escapeText
+  const q = o.nativeQuestion
+  const id = e(o.id)
+  const d = nativeDraft(q)
+  const context = nativeContext(q)
+  const long = context.length > 220
+  const preview = long && !d.full ? context.slice(0, 220).replace(/[\ud800-\udbff]$/, '') + '…' : context
+  const send = canWakeScheduler() && !!q.eventId
+  const home = state.roleThreads?.scheduler?.findIndex(t => t.kind === 'bot-chat')
+  const time = new Date(q.askedAt)
+  const date = Number.isFinite(time.valueOf()) ? time.toLocaleString(locale, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : ''
+  const toggle = (action, open, label) => `<button class="ghost small blue" data-action="${action}" data-id="${id}" aria-expanded="${!!open}">${open ? tr('nativeLess') : label}</button>`
+  const questions = nativeQuestions(q).map(({ question, multi, replies }, i) => {
+    const a = d.answers[i]
+    const hint = tr(replies.length ? 'nativeOther' : 'nativeText')
+    return `<section class="native-question">
+      ${question ? `<strong>${e(question)} ${multi ? `<span class="pill blue">${tr('nativeMulti')}</span>` : ''}</strong>` : ''}
+      ${replies.map(({ label, detail, recommended }, j) =>
+        `<button class="native-option" data-action="nativeChoice" data-id="${id}" data-key="${i}" data-value="${j+1}" aria-pressed="${a.choices.includes(j+1)}" ${d.sending ? 'disabled' : ''}>
+        <b>${j+1}</b><span>${e(label)}${recommended ? ` <span class="amber" title="${tr('recommended')}">★</span>` : ''}
+        ${detail ? `<small>${e(detail)}</small>` : ''}</span></button>`).join('')}
+      <textarea rows="2" name="nativeText" data-id="${id}" data-key="${i}" data-draft="${e(nativeKey(q))}" maxlength="2000" placeholder="${hint}" aria-label="${hint}" ${d.sending ? 'disabled' : ''}>${e(a.text)}</textarea>
+    </section>`
+  }).join('')
+  return `<article class="ticket card native-card">
+    <div class="row between"><h3>${e(o.title)}</h3><code>#${e(q.itemNumber)}</code></div>
+    <div class="decision-head">${robot('scheduler', 20)}<small>Orca${date ? ' · ' + e(date) : ''}</small>
+      ${!state.demo && !remoteBoard() && home >= 0 ? `<button class="ghost blue" data-action="focus" data-value="scheduler" data-id="${home}">${tr('chat')} ${icon('arrow', 12)}</button>` : ''}</div>
+    ${q.links.slice(0, d.links ? undefined : 2).map(nativeLink).join('')}
+    ${q.links.length > 2 ? toggle('nativeLinks', d.links, html('nativeMoreLinks', { count: q.links.length - 2 })) : ''}
+    ${preview ? `<p class="decision-context">${e(preview)}</p>` : ''}
+    ${long ? toggle('nativeContext', d.full, tr('nativeMore')) : ''}
+    ${questions}
+    <button class="native-submit ${send ? 'primary' : ''}" data-action="${send ? 'nativeSend' : 'nativeCopy'}" data-id="${id}" ${!complete(d) || d.sending ? 'disabled' : ''}>${tr(send ? 'nativeSend' : 'nativeCopy')}</button>
+    ${send ? '' : `<small>${tr(state.demo ? 'nativeDemo' : 'nativeGuide')}</small>`}
+  </article>`
+}
+
 function decision(o) {
   const e = escapeText
   const card = o.needsYouCard
@@ -676,6 +772,7 @@ function decision(o) {
 }
 
 function ticket(o) {
+  if (o.nativeQuestion) return nativeTicket(o)
   const e = escapeText
   const role =
     o.stage === 'planned'
@@ -1022,10 +1119,13 @@ async function copyGuide(text) {
   } catch {
     const field = document.createElement('textarea')
     field.value = text
-    $('#bot').append(field)
+    panel.append(field)
     field.select()
-    if (!document.execCommand('copy')) throw new Error(tr('copyError'))
-    field.remove()
+    try {
+      if (!document.execCommand('copy')) throw new Error(tr('copyError'))
+    } finally {
+      field.remove()
+    }
   }
   toast(tr('copied'))
 }
@@ -1069,6 +1169,13 @@ function render() {
   const editing = active?.name === 'note' && tab === 'loop' && decisionNotes.has(active.dataset.id)
   panel.innerHTML = tab === 'map' ? mapView() : tab === 'loop' ? loopView() : configView()
   if (active?.dataset?.action === 'mergeRange') $('.trend')?.focus({ preventScroll: true })
+  if (active?.name === 'nativeText') {
+    const input = [...panel.querySelectorAll('[name=nativeText]')].find(el =>
+      el.dataset.draft === active.dataset.draft && el.dataset.key === active.dataset.key)
+    input?.focus({ preventScroll: true })
+    input?.setSelectionRange(active.selectionStart, active.selectionEnd)
+    if (input) input.scrollTop = active.scrollTop
+  }
   if (active?.name === 'steer' && steering) {
     const input = $('[name=steer]')
     input?.focus({ preventScroll: true })
@@ -1162,6 +1269,9 @@ function scheduleBotRefresh() {
 }
 
 let lastSnapshot
+let composingAnswer = false
+panel.addEventListener('compositionstart', e => { composingAnswer = e.target.name === 'nativeText' })
+panel.addEventListener('compositionend', () => { composingAnswer = false })
 async function refresh(force = false, refreshGithub = false) {
   const token = ++refreshId
   const next = readLocale()
@@ -1178,6 +1288,10 @@ async function refresh(force = false, refreshGithub = false) {
     ...(requestedBot && { botId: requestedBot })
   })
   if (token !== refreshId) return
+  if (composingAnswer && document.activeElement?.name === 'nativeText' && !force) {
+    scheduleBotRefresh()
+    return
+  }
   if (result.demoMode) result.demo = true
   const focusChanged =
     state &&
@@ -1205,6 +1319,15 @@ async function refresh(force = false, refreshGithub = false) {
   state = boardState({ ...result, locale })
   scheduleBotRefresh()
   if (unchanged && !force && !result.create) return
+  if (nativeDrafts.size) {
+    const events = new Map(state.orders.filter(o => o.nativeQuestion).map(({ nativeQuestion: q }) =>
+      [nativeKey(q, null), q.eventId]))
+    for (const key of nativeDrafts.keys()) {
+      const [env, bot, item, event] = JSON.parse(key)
+      const next = events.get(JSON.stringify([env, bot, item, null]))
+      if (next !== undefined && next !== event) nativeDrafts.delete(key)
+    }
+  }
   for (const [id, draft] of decisionNotes) {
     const order = state.orders.find((o) => o.id === id)
     if (switched || !order?.needsYouCard || order.candidateSha !== draft.sha || observing())
@@ -1359,6 +1482,16 @@ panel.addEventListener('input', (e) => {
     steering.message = field.value
     return
   }
+  if (field.name === 'nativeText') {
+    const q = currentQuestion(field.dataset.id)
+    if (!q) return
+    const d = nativeDraft(q)
+    if (d.sending) return
+    d.answers[field.dataset.key].text = field.value
+    const button = field.closest?.('.native-card')?.querySelector('.native-submit')
+    if (button) button.disabled = !complete(d)
+    return
+  }
   if (field.name === 'note') {
     const order = state.orders.find((o) => o.id === field.dataset.id)
     if (order?.needsYouCard && !observing())
@@ -1474,6 +1607,51 @@ document.addEventListener('click', (e) => {
   if (action === 'steer' || action === 'sendSteer') e.stopPropagation()
   // Navigation and local controls must remain usable during writes.
   switch (action) {
+    case 'nativeContext':
+    case 'nativeLinks':
+    case 'nativeChoice': {
+      const q = currentQuestion(id)
+      if (!q) return
+      const d = nativeDraft(q)
+      if (action === 'nativeContext') d.full = !d.full
+      else if (action === 'nativeLinks') d.links = !d.links
+      else {
+        const n = Number(value)
+        const a = d.answers[key]
+        if (d.sending || !a || !q.decisions[key]?.replies[n - 1]) return
+        a.choices = a.choices.includes(n) ? a.choices.filter(x => x !== n)
+          : q.decisions[key].multi ? [...a.choices, n].sort((x, y) => x - y) : [n]
+      }
+      render()
+      return
+    }
+    case 'nativeCopy':
+    case 'nativeSend': {
+      const q = currentQuestion(id)
+      if (!q) return
+      const d = nativeDraft(q)
+      if (!complete(d) || d.sending) return
+      if (action === 'nativeCopy') return void copyAnswer(q, d).catch(err => toast(err.message, true))
+      if (!canWakeScheduler() || !q.eventId) return
+      const draftKey = nativeKey(q)
+      return run(async () => {
+        d.sending = true
+        render()
+        try {
+          const result = await rpc('item.answer', {
+            ...context(), ...remoteSelector(), focusRevision: state.focusRevision,
+            botId: state.config.attachedBot.botId, itemNumber: q.itemNumber,
+            questionEventId: q.eventId, answers: structuredClone(d.answers)
+          })
+          if (!result?.sent) throw new Error(tr('failed'))
+          nativeDrafts.delete(draftKey)
+          toast(tr('nativeSent'))
+        } finally {
+          d.sending = false
+          if (tab === 'loop') render()
+        }
+      })
+    }
     case 'steer':
       if (state.demo) return toast(tr('steerDemo'))
       if (observing()) return

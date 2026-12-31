@@ -344,3 +344,25 @@ for (const [label, hostId, branch, exists] of [
     assert.equal(folderBot({ kind: 'folder', name, path, hostId, branch }, bots, home), null)
   })
 }
+
+test('explicit sync upgrades only the dedicated legacy wake trigger with the complete answer contract', async () => {
+  const calls = []
+  const on = [{ source: 'webhook', event: 'call', where: [{ path: 'body.source', op: '=', values: ['relaypod'] }] }]
+  const bridge = createBootstrapBridge(async args => {
+    calls.push(args)
+    if (args[0] === 'webhooks') return { result: { hooks: [
+      { automationName: 'Relaypod 调度唤醒', automationId: 'rule', botId: 'test' }
+    ] } }
+    const rule = { id: 'rule', botId: 'test', on, prompt: '收到 Relaypod 侧边栏唤醒事件。' }
+    if (args[1] === 'list') return { result: { automations: [rule] } }
+    return { result: { automation: { ...rule, prompt: args[args.indexOf('--prompt') + 1] } } }
+  })
+  assert.equal(await bridge.ensureWakeAutomation('test'), 'updated')
+  const edit = calls.at(-1)
+  assert.deepEqual(edit.slice(0, 3), ['automations', 'edit', 'rule'])
+  assert.match(edit[edit.indexOf('--on') + 1], /body.source,body.intent,body.orderId,.*body.itemNumber.*body.questionEventId.*body.note/)
+  assert.match(edit[edit.indexOf('--prompt') + 1], /intent=answer.*item show.*needs_you.*question.eventId.*in-progress.*--expected-version/)
+  on.push({ source: 'github', event: 'opened' })
+  await bridge.ensureWakeAutomation('test')
+  assert.equal(calls.filter(a => a[1] === 'edit').length, 1)
+})

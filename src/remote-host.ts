@@ -3,6 +3,7 @@ import {
   cached,
   createGithubBridge,
   inspectWorkerHandle,
+  listBotItems,
   listGhRepos,
   pairedQuery,
   parseWorker,
@@ -53,52 +54,8 @@ function parseSpace(value: Row, environment: string): Space[] {
 function remoteHost(bot: BotDirectoryItem, query: ReturnType<typeof pairedQuery>, gh: typeof listGhRepos) {
   const { id, environment } = bot
   check(validEnvironment(environment), '远端主机无效')
-  const items = cached(
-    async () => {
-      const rows: unknown[] = []
-      let cursor: unknown
-      const visited = new Set<string>()
-      const end = Date.now() + 3000
-      do {
-        check(Date.now() < end && rows.length < 5000, '远端工单清单不完整')
-        const { result } = await query(
-          [
-            'bot',
-            'item',
-            'list',
-            '--bot',
-            id,
-            '--all',
-            ...(field(cursor, 1024) ? ['--cursor', cursor] : []),
-            '--json'
-          ],
-          Math.max(1, end - Date.now())
-        )
-        check(
-          Array.isArray(result?.items) &&
-            (!result.botId || result.botId === id) &&
-            (!result.botName || result.botName === bot.name),
-          '远端 Item 目录无效'
-        )
-        rows.push(...result.items)
-        const next = result.nextCursor
-        check(
-          !next
-            ? !result.hasMore && !result.truncated
-            : field(next, 1024) && !/^-|[\x00-\x1f]/.test(next) && next !== cursor,
-          '远端分页信息无效'
-        )
-        if (next) {
-          check(!visited.has(next) && visited.size < 100, '远端分页异常')
-          visited.add(next)
-        }
-        cursor = next
-      } while (cursor)
-      return rows
-    },
-    [],
-    4000
-  )
+  const freshItems = () => listBotItems(query, id, bot.name, true)
+  const items = cached(freshItems, [], 4000)
   const workers = cached(
     async () => {
       const { result } = await query(['bot', 'work', 'list', '--bot', id, '--json'], 2500)
@@ -156,6 +113,7 @@ function remoteHost(bot: BotDirectoryItem, query: ReturnType<typeof pairedQuery>
   return {
     read,
     items,
+    freshItems,
     models,
     worker,
     workers,

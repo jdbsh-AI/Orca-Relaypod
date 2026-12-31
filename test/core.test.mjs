@@ -464,7 +464,7 @@ test('Bot runtime projects only known fields, coalesces reads and expires per id
   const [a, b] = await Promise.all([load(name, 'bot'), load(name, 'bot')])
   assert.deepEqual(
     calls,
-    ['item', 'work'].map((kind) => [['bot', kind, 'list', '--bot', name, '--json'], 2500])
+    ['item', 'work'].map((kind) => [['bot', kind, 'list', '--bot', kind === 'item' ? 'bot' : name, '--json'], 2500])
   )
   assert.deepEqual(a, {
     items: [{ number: 1, title: '事项', status: 'in_progress', dispatchIds: ['d'] }],
@@ -491,7 +491,7 @@ test('Bot runtime degrades each command independently on timeout or a malformed 
       if (name === 'a') throw Error('timeout')
       return {
         ok: true,
-        result: { botName: name, botId: 'id', items: [{ number: 2, title: 'x', status: 'needs_you' }] }
+        result: { botName: 'b', botId: 'id', items: [{ number: 2, title: 'x', status: 'needs_you' }] }
       }
     }
     if (name === 'b') return { ok: true, result: { items: {} } }
@@ -1107,4 +1107,38 @@ exit 2
       return true
     })
   }
+})
+
+test('answer POST sends only the five allowlisted fields and refuses redirects', async t => {
+  const command = { source: 'relaypod', intent: 'answer', itemNumber: 37,
+    questionEventId: 'e37', note: '[item:#37 event:e37] | Q1 1. "Web"' }
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    assert.equal(options.method, 'POST')
+    assert.equal(options.redirect, 'error')
+    assert.deepEqual(JSON.parse(options.body), command)
+    return new Response(null, { status: 202 })
+  })
+  assert.equal((await trigger('https://example.test/hook', { ...command, extra: true })).status, 202)
+})
+
+test('local Item collection follows safe cursors within one budget and discards a stale page', async () => {
+  const calls = []
+  let stale = false
+  const load = createBotRuntimeLoader(async (args, timeout) => {
+    if (args[1] === 'work') return { ok: true, result: { items: [] } }
+    calls.push(args)
+    assert.ok(timeout <= 2500 && timeout > 0)
+    const next = args.includes('--cursor')
+    return { ok: true, result: { botId: 'id', botName: 'Example', stale: next && stale,
+      nextCursor: next ? null : 'next',
+      items: next ? [{ number: 51, title: 'Open', status: 'needs_you',
+        question: { eventId: 'e51', gist: 'Explain' } }] : [] } }
+  })
+  const first = await load('Example', 'id')
+  assert.equal(first.items[0].nativeQuestion.eventId, 'e51')
+  assert.deepEqual(calls[1], ['bot', 'item', 'list', '--bot', 'id', '--cursor', 'next', '--json'])
+  stale = true
+  const second = await load('Example', 'id', true)
+  assert.equal(second.stale, true)
+  assert.deepEqual(second.items, [])
 })

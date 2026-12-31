@@ -19,6 +19,27 @@ export type BotLocation = {
   environment: string | null
   transport: 'local-file' | 'remote-items'
 }
+export type NativeQuestion = {
+  itemNumber: number
+  itemVersion: number | null
+  eventId: string
+  askedAt: string
+  gist: string
+  text: string
+  decisions: {
+    question: string
+    multi: boolean
+    replies: { label: string; detail: string; recommended: boolean }[]
+  }[]
+  links: { kind: string; title: string; state: string; ref: string }[]
+}
+export type AnswerCommand = {
+  source: 'relaypod'
+  intent: 'answer'
+  itemNumber: number
+  questionEventId: string
+  note: string
+}
 export type RemoteCommand =
   | {
       source: 'relaypod'
@@ -160,6 +181,7 @@ export type WorkOrder = {
   circuitBroken: boolean
   needsYouReason?: 'high-risk' | 'manual-pr' | 'circuit-broken' | 'retry-limit' | 'blocker' | 'takeover' | ReconcileAnomaly['kind']
   needsYouCard?: NeedsYouCard
+  nativeQuestion?: NativeQuestion
   retryPath?: 'A' | 'B' | null
   suggestedDifficulty?: Difficulty | null
   requestedEffort?: string | null

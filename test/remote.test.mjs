@@ -973,3 +973,101 @@ test('a conflicting webhook or an ambiguous wake inventory blocks bootstrap befo
     assert.equal(calls.some(a => a[1] === 'edit' || a[1] === 'create'), false)
   }
 })
+
+const nativeItem = {
+  number: 37, version: 6, status: 'needs_you', title: 'Launch',
+  lastActivityAt: '2026-01-02T12:00:00Z', chat: 'omit',
+  links: [
+    { kind: 'dispatch', title: 'Review', state: 'completed', ref: 'ctx_review', private: 'omit' },
+    { kind: 'pr', title: 'Changes', state: 'open', ref: 'org/demo#3' }
+  ],
+  question: {
+    eventId: 'e37', asked: { at: '2026-01-02T11:00:00Z' }, gist: 'Context\nline two', text: 'Fallback',
+    decisions: [
+      { question: 'When?', replies: [{ label: 'Today', description: 'Fast', recommended: true }, { label: 'Later' }] },
+      { question: 'Where?', multi: true, replies: [{ label: 'Web' }, { label: 'Mobile' }] }
+    ]
+  }
+}
+
+test('native questions preserve structure on both transports and distinguish fixed approvals', async () => {
+  const { createBotRuntimeLoader } = await import('../src/bridge.ts')
+  const { projectLocalQuestions } = await import('../src/remote-ledger.ts')
+  const open = { ...nativeItem, number: 38, question: { eventId: 'e38', text: 'What next?' } }
+  const fixed = { ...nativeItem, question: { eventId: 'e39', decisions: [{
+    question: 'Review?', replies: ['批准', '打回重修', '取消工单'].map(label => ({ label }))
+  }] } }
+  assert.ok(projectItem(fixed, environment).needsYouCard)
+  const order = projectItem(nativeItem, environment)
+  assert.equal(order.needsYouCard, undefined)
+  const q = order.nativeQuestion
+  assert.equal(q.itemNumber, 37)
+  assert.equal(q.itemVersion, 6)
+  assert.equal(q.eventId, 'e37')
+  assert.equal(q.askedAt, nativeItem.question.asked.at)
+  assert.equal(q.gist, nativeItem.question.gist)
+  assert.equal(q.text, 'Fallback')
+  assert.deepEqual(q.decisions[0].replies[0], { label: 'Today', detail: 'Fast', recommended: true })
+  assert.equal(q.decisions[0].multi, false)
+  assert.equal(q.decisions[1].multi, true)
+  assert.deepEqual(q.links.map(l => l.title), ['Review', 'Changes'])
+  assert.doesNotMatch(JSON.stringify(q), /omit/)
+  const items = [nativeItem, open, open]
+  const load = createBotRuntimeLoader(async args => {
+    if (args[1] === 'item') assert.equal(field(args, '--bot'), 'bot')
+    return { ok: true, result: { botId: 'bot', botName: 'Example', items: args[1] === 'item' ? items : [] } }
+  })
+  const runtime = await load('Example', 'bot')
+  assert.deepEqual(runtime.items[0].nativeQuestion, q)
+  const state = { ...initialState(), orders: [{ ...projectItem(fixed, environment), id: 'local' }] }
+  const projected = projectLocalQuestions(state, runtime.items)
+  assert.equal(projected.orders.length, 2)
+  assert.equal(projected.orders[0].id, 'local')
+  assert.deepEqual(projected.orders[0].nativeQuestion, q)
+  assert.ok(state.orders[0].needsYouCard)
+  assert.equal(state.orders[0].nativeQuestion, undefined)
+  assert.deepEqual(projected.orders[1].nativeQuestion.decisions, [])
+  assert.equal(projected.orders[1].nativeQuestion.text, 'What next?')
+})
+
+test('answer verifies live Item and builds bounded, clean answers from authoritative labels', async t => {
+  const { rpc, mock, deliveries, calls } = await fixture(t)
+  mock.items = [nativeItem]
+  await rpc('bot.bootstrap', { botId, preset: 'auto' })
+  const { revision, focusRevision, stateFile: sourceFile } = await rpc('snapshot')
+  const data = {
+    revision, focusRevision, sourceFile, demo: false, botId, environment,
+    itemNumber: 37, questionEventId: 'e37',
+    answers: [{ choices: [2], text: 'a\n\0b' + 'x'.repeat(2200) }, { choices: [1, 2], text: 'also here' }]
+  }
+  const send = patch => rpc('item.answer', { ...data, ...patch })
+  await assert.rejects(send(), /Webhook/)
+  await rpc('webhook.save', { url: 'https://example.test/hook' })
+  for (const patch of [{ demoMode: true }, { revision: -1 }, { focusRevision: -1 }, { botId: 'other' },
+    { questionEventId: 'stale' }, { itemNumber: 99 }, { note: 'forged' }, { answers: [] },
+    ...[[1, 2], [0], [3], ['1'], []].map(choices => ({ answers: [{ choices, text: '' }, data.answers[1]] }))])
+    await assert.rejects(send(patch))
+  mock.items = [{ ...nativeItem, status: 'in_progress' }]
+  await assert.rejects(send())
+  mock.items = [{ ...nativeItem, question: { ...nativeItem.question, eventId: 'e38' } }]
+  await assert.rejects(send())
+  assert.equal(deliveries.length, 0)
+  mock.items = [nativeItem]
+  mock.failPost = true
+  await assert.rejects(send(), e => !/secret URL/.test(e.message))
+  mock.failPost = false
+  assert.deepEqual(await send(), { sent: true })
+  const [body] = deliveries
+  assert.deepEqual(body, { source: 'relaypod', intent: 'answer', itemNumber: 37, questionEventId: 'e37', note: body.note })
+  assert.match(body.note, /^\[item:#37 event:e37\].*2.*Later.*1.*Web.*2.*Mobile/)
+  assert.match(body.note, /a +b/)
+  assert.match(body.note, /also here/)
+  assert.doesNotMatch(body.note, /[\x00-\x1f]/)
+  assert.ok(body.note.length <= 2000 && body.note.length > 1000)
+  await rpc('demo.load')
+  const before = calls.length
+  await assert.rejects(send({ demo: true }))
+  await rpc('snapshot')
+  assert.equal(calls.length, before)
+  assert.equal(deliveries.length, 1)
+})

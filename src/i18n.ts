@@ -12,6 +12,9 @@ export function normalizeLocale(input: unknown): Locale {
 
 // One [zh, en, ja] row per message. Keep presentation separate from ledger values.
 const messages = {
+  invalidAnswer: ["答复内容无效，请检查每题的选择", "Check the answers to each question.", "各質問の回答を確認してください。"],
+  staleAnswer: ["原生问题已变化或无法核验，请刷新后重试", "The question changed or could not be verified. Refresh and retry.", "質問が変更されたか確認できません。更新して再試行してください。"],
+  answerError: ["答复发送失败，请核对 Webhook 和原生卡片", "Could not send. Check the webhook and the Orca card.", "送信できません。Webhook と Orca カードを確認してください。"],
   retryOnce: ["重试一次", "Retry once", "1 回だけ再試行"],
   takeOver: ["人工接管", "Take over", "手動で引き継ぐ"],
   fixedContinue: ["已修复，继续", "Fixed, resume", "解決済み、再開"],
@@ -93,6 +96,14 @@ const messages = {
   task5020: ["补齐导出文件名后缀", "Add missing file extensions on export", "エクスポート時に拡張子を補う"],
   task5021: ["深色主题下的代码高亮", "Highlight code in dark mode", "ダークモードのコード強調表示"],
   task5022: ["修复标签页重复打开", "Prevent duplicate tabs", "タブの重複を防止"],
+  demoQuestion: ["选择下一轮测试范围", "Choose the next test scope", "次のテスト範囲を選択"],
+  demoGist: ["搜索功能已通过初审。请确认发布前还要覆盖哪些场景。", "Search passed the initial review. Which scenarios should we test before release?", "検索機能の初回レビューが完了しました。リリース前に確認する項目を選んでください。"],
+  demoScope: ["需要验证哪些操作？", "What should we verify?", "どの操作を確認しますか？"],
+  demoKeys: ["键盘导航", "Keyboard navigation", "キーボード操作"],
+  demoDetail: ["用方向键切换结果，回车打开", "Move with arrow keys and open with Enter", "矢印キーで移動し、Enter で開く"],
+  demoFilter: ["组合筛选", "Combined filters", "複数条件の絞り込み"],
+  demoEmpty: ["空结果提示", "No results message", "検索結果がない場合の表示"],
+  demoTheme: ["深色模式", "Dark mode", "ダークモード"],
   task5023: ["整理键盘导航路径", "Improve keyboard navigation", "キーボード操作の順序を整理"],
   generic: ["操作失败，请刷新后重试", "Action failed. Refresh and retry.", "失敗しました。更新して再試行してください。"],
   boundSkill: ["已绑定工单库并同步 Skill。", "Task store linked and Skill synced. ", "台帳を接続し、Skill を同期しました。"],

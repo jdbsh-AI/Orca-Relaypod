@@ -1,7 +1,10 @@
 import { msg, type Locale } from './i18n.ts'
 import { createHash } from 'node:crypto'
 import { check, field } from './core/effort-router.ts'
+import { nativeQuestion } from './native-question.ts'
+import type { BotRuntime } from './bridge.ts'
 import type {
+  AnswerCommand,
   Difficulty,
   FactoryState,
   NeedsYouCard,
@@ -133,8 +136,8 @@ function card(item: Row, number: number, locale: Locale = 'zh'): NeedsYouCard {
 export function projectItem(value: unknown, environment: string, locale: Locale = 'zh'): WorkOrder | undefined {
   const item = row(value)
   const { number } = item
-  const title = single(item.title, 240)
   const status = native.get(single(item.status, 32).toLowerCase().replace(/[ -]/g, '_'))
+  const title = single(item.title, status === 'needs_you' ? 4096 : 240)
   if (!status || typeof number !== 'number' || !Number.isSafeInteger(number) || number < 1 || !title) return
   const marker =
     parseRemoteMarker(
@@ -151,9 +154,12 @@ export function projectItem(value: unknown, environment: string, locale: Locale 
       ? status
       : (marker?.stage ?? status)
   const stage = lanes[stageName]
-  const updatedAt = date(item.completedAt ?? item.closedAt ?? item.doneAt ?? item.updatedAt ?? item.createdAt)
+  const updatedAt = date(
+    item.completedAt ?? item.closedAt ?? item.doneAt ?? item.lastActivityAt ?? item.updatedAt ?? item.createdAt
+  )
   const mergedAt = stage === 'merged' ? date(item.mergedAt) : null
-  const decision = stage === 'needs-you' ? card(item, number) : undefined
+  const question = status === 'needs_you' ? nativeQuestion(item, number) : undefined
+  const decision = stage === 'needs-you' && !question ? card(item, number) : undefined
   const version = createHash('sha256')
     .update(
       JSON.stringify([
@@ -162,7 +168,7 @@ export function projectItem(value: unknown, environment: string, locale: Locale 
         title,
         marker?.sha,
         marker?.highRisk,
-        decision
+        question ?? decision
       ])
     )
     .digest('hex')
@@ -178,7 +184,7 @@ export function projectItem(value: unknown, environment: string, locale: Locale 
   ].filter(dispatch)
   const tree = marker?.worktree
   return {
-    id: 'item-' + number + (decision ? '-' + version : ''),
+    id: 'item-' + number + (decision || question ? '-' + version : ''),
     title,
     stage,
     remoteStage: stageName,
@@ -208,9 +214,37 @@ export function projectItem(value: unknown, environment: string, locale: Locale 
     candidateSha: marker?.sha,
     ...(tree && { worktreeId: tree, worktree: { name: tree, workspaceId: tree, hostId: environment } }),
     ...(stageName === 'cancelled' && { cancelledAt: updatedAt }),
+    ...(question && { nativeQuestion: question }),
     // Hash the original fallback above, independent of the language used for display.
     ...(decision && { needsYouCard: locale === 'zh' ? decision : card(item, number, locale) })
   }
+}
+
+export function linkedNumber(order: WorkOrder) {
+  return order.orcaItemNumber ?? order.needsYouCard?.orcaItemNumber ?? order.history.at(-1)?.orcaItemNumber
+}
+
+// Snapshot only. Native questions never enter the persisted ledger or its state machine.
+export function projectLocalQuestions(state: FactoryState, items: BotRuntime['items']) {
+  const waiting = new Map(items.filter(i => i.status === 'needs_you' && i.nativeQuestion)
+    .map(i => [i.number, i]))
+  const orders = state.orders.map(order => {
+    const item = waiting.get(linkedNumber(order) ?? 0)
+    if (!item || order.cancelledAt || order.stage === 'merged') return order
+    waiting.delete(item.number)
+    return { ...order, stage: 'needs-you' as const, orcaItemNumber: item.number,
+      nativeQuestion: item.nativeQuestion, needsYouCard: undefined }
+  })
+  for (const item of waiting.values()) {
+    const at = date(item.nativeQuestion?.askedAt)
+    orders.push({
+      id: 'native-' + item.number, orcaItemNumber: item.number, title: item.title,
+      stage: 'needs-you', nativeQuestion: item.nativeQuestion, tags: [], difficulty: 'medium',
+      createdAt: at, updatedAt: at, history: [], reviews: [], consecutiveRejects: 0,
+      highRisk: false, circuitBroken: false
+    })
+  }
+  return { ...state, orders }
 }
 
 export function projectLedger(state: FactoryState, items: unknown[], environment: string, locale: Locale = 'zh') {
@@ -291,7 +325,11 @@ export function validatePending(entries: PendingCommand[]) {
       )
   }
 }
-export function webhookBody(command: RemoteCommand) {
+export function webhookBody(command: RemoteCommand | AnswerCommand) {
+  if (command.intent === 'answer') {
+    const { itemNumber, questionEventId, note } = command
+    return { source: 'relaypod', intent: 'answer', itemNumber, questionEventId, note }
+  }
   const { intent, orderId } = command
   const source = 'relaypod'
   return intent === 'create'

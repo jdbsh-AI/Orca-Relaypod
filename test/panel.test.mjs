@@ -125,10 +125,12 @@ async function mount({
   }
   const requests = []
   const payloads = []
+  const copied = []
   const root = { dataset: {}, className: scheme, classList: { contains: (name) => root.className === name } }
   await runInNewContext(source, {
     structuredClone,
     URLSearchParams,
+    navigator: { clipboard: { writeText: async text => copied.push(text) } },
     crypto,
     MutationObserver: class {
       constructor(fn) {
@@ -179,7 +181,7 @@ async function mount({
   const click = (dataset) => events.click({ target: { closest: () => ({ dataset }) } })
   assert.match(elements.header.innerHTML, /<h1[^>]*>Relaypod<\/h1>/)
   assert.doesNotMatch(elements.header.innerHTML, /class="row connection"|只读观测|完整工作流/)
-  return { ...elements, elements, requests, payloads, click, root, events, snapshot,
+  return { ...elements, elements, requests, payloads, copied, click, root, events, snapshot,
     switchLocale(next) { locale = next; return events.visibilitychange() } }
 }
 
@@ -1340,4 +1342,72 @@ test('GitHub picker mirrors manual edits and preserves draft revision across rep
   assert.match(frame.main.innerHTML, /id="githubRepo"[^>]+value="org\/custom"/)
   frame.click({ action: 'saveGithub' })
   assert.equal(frame.payloads[frame.requests.indexOf('factory.github.save')].revision, 0)
+})
+
+test('native drafts survive a changed poll, escape every field and reset on a new event', async () => {
+  const attack = '"><img onerror=alert(1)>'
+  const q = { itemNumber: 37, eventId: 'e3', gist: attack + 'x'.repeat(240) + 'tail', text: '',
+    links: [1,2,3].map(i => ({ title: attack + i, state: 'completed', kind: 'pr' })),
+    decisions: [false, true].map(multi => ({ multi, question: attack, replies: [
+      { label: attack, detail: attack, recommended: true }, { label: 'Second' }
+    ] })) }
+  const order = { ...decisionOrder, id: 'native', nativeQuestion: q, title: attack }
+  const frame = await mount({ orders: [order], webhookConfigured: true,
+    pending: { 'factory.item.answer': { promise: Promise.resolve({ sent: true }) } },
+    config: { attachedBot: { mode: 'workflow', botId: 'bot' } } })
+  frame.click({ action: 'tab', value: 'loop' })
+  const markup = () => frame.main.innerHTML
+  assert.doesNotMatch(markup(), /<img|xtail|data-action="resolve"/)
+  assert.match(markup(), /★/)
+  const click = (action, key, value) => frame.click({ action, key, value, id: 'native' })
+  click('nativeContext')
+  click('nativeLinks')
+  click('nativeChoice', '0', '1')
+  click('nativeChoice', '0', '2')
+  click('nativeChoice', '1', '1')
+  click('nativeChoice', '1', '2')
+  frame.events.input({ target: { name: 'nativeText', dataset: { id: 'native', key: '1' }, value: attack } })
+  assert.equal(frame.requests.length, 1)
+  frame.snapshot.revision++
+  await frame.events.poll()
+  assert.equal(markup().match(/aria-pressed="true"/g).length, 3)
+  assert.match(markup(), /xtail/)
+  assert.match(markup(), /&lt;img onerror=alert\(1\)&gt;3/)
+  assert.match(markup(), /&gt;<\/textarea>/)
+  assert.doesNotMatch(markup(), /<img/)
+  click('nativeChoice', '1', '1')
+  click('nativeSend')
+  await new Promise(setImmediate)
+  const payload = frame.payloads[frame.requests.indexOf('factory.item.answer')]
+  assert.equal(payload.questionEventId, 'e3')
+  assert.match(frame['#toast'].textContent, /Webhook.*Bot.*Orca/)
+  assert.doesNotMatch(markup(), /aria-pressed="true"|&gt;<\/textarea>/)
+  assert.deepEqual(JSON.parse(JSON.stringify(payload.answers)), [{ choices: [2], text: '' }, { choices: [2], text: attack }])
+  click('nativeChoice', '0', '2')
+  order.nativeQuestion = { ...q, eventId: 'e4', decisions: [], gist: '', text: attack }
+  frame.snapshot.webhookConfigured = false
+  await frame.events.poll()
+  assert.doesNotMatch(markup(), /<img|aria-pressed="true"|nativeSend/)
+  assert.match(markup(), /&lt;img.*[^]*<textarea[^>]*><\/textarea>[^]*nativeCopy/)
+  frame.events.input({ target: { name: 'nativeText', dataset: { id: 'native', key: '0' }, value: 'Open reply' } })
+  click('nativeCopy')
+  await new Promise(setImmediate)
+  assert.deepEqual(frame.copied, ['[item:#37 event:e4]\n\nOpen reply'])
+})
+
+test('observe supports formatted copy and never sends', async () => {
+  const nativeQuestion = { itemNumber: 15, eventId: 'e15', gist: '', text: 'Background\nTarget?\n1. Web\n2. Mobile',
+    links: [], decisions: [{ question: 'Target?', multi: true, replies: [{ label: 'Web' }, { label: 'Mobile' }] }] }
+  const frame = await mount({ orders: [{ ...decisionOrder, id: 'item', nativeQuestion }],
+    config: { attachedBot: { mode: 'observe', botId: 'bot' } }, webhookConfigured: true })
+  frame.click({ action: 'tab', value: 'loop' })
+  assert.doesNotMatch(frame.main.innerHTML, /nativeSend|1\. Web/)
+  assert.match(frame.main.innerHTML, /Background/)
+  for (const value of ['1','2']) frame.click({ action: 'nativeChoice', id: 'item', key: '0', value })
+  frame.events.input({ target: { name: 'nativeText', dataset: { id: 'item', key: '0' }, value: 'Extra' } })
+  frame.click({ action: 'nativeSend', id: 'item' })
+  frame.click({ action: 'nativeCopy', id: 'item' })
+  await new Promise(setImmediate)
+  assert.deepEqual(frame.requests, ['factory.snapshot'])
+  assert.deepEqual(frame.copied, ['[item:#15 event:e15]\n\nTarget?\n1. Web\n2. Mobile\nExtra'])
 })

@@ -120,6 +120,7 @@ async function setup(
   const calls: string[] = []
   const runtime: BotRuntime = { items: [], workers: [], stale: false }
   const runtimeCalls: string[][] = []
+  const timing: { wait?: Promise<void> } = {}
   const github = {
     connected: false,
     offline: false,
@@ -168,6 +169,11 @@ async function setup(
     if (bootstrap.fail === args[1]) throw new Error('private error')
     if (args[0] === 'repo') return { result: { repos: [{ id: 'local', path: dir }] } }
     if (args[0] === 'webhooks') return { result: { hooks: bootstrap.hooks } }
+    if (args[1] === 'list') {
+      const create = bootstrap.calls.find(a => a[1] === 'create')!
+      return { result: { automations: [{ id: 'automation', botId: 'bot-a',
+        on: create[create.indexOf('--on') + 1], prompt: create[create.indexOf('--prompt') + 1] }] } }
+    }
     if (args[1] === 'trigger-options') return { result: {} }
     assert.equal(args[1], 'create')
     bootstrap.hooks.push({
@@ -239,6 +245,7 @@ async function setup(
             loadBotRuntime: async (name, id) => {
               assert.ok(id)
               runtimeCalls.push([name, id])
+              await timing.wait
               return runtime
             },
             revealBoard: async () => {
@@ -308,6 +315,7 @@ async function setup(
     directory,
     runtime,
     runtimeCalls,
+    timing,
     navigation,
     bootstrap,
     github
@@ -422,11 +430,13 @@ test('demo decisions and demo orders stay in memory, no live workspace or webhoo
   fixture(async ({ request, snapshot, file }) => {
     await request('demo.load')
     const state = await snapshot()
-    assert.equal(state.stats.needsYou, 2)
+    assert.equal(state.stats.needsYou, 3)
+    const question = state.orders.find(o => o.nativeQuestion)?.nativeQuestion
+    assert.ok(question?.decisions[0].multi && question.decisions[0].replies[0].recommended)
     await assert.rejects(request('order.openWorkspace', { workspaceId: 'w1' }))
     await assert.rejects(request('webhook.test'))
     await request('order.resolve', { demo: true, revision: state.revision, id: '5017', action: 'approve' })
-    assert.equal((await snapshot()).stats.needsYou, 1)
+    assert.equal((await snapshot()).stats.needsYou, 2)
     await request('order.create', { demo: true, revision: state.revision + 1, title: 'demo' })
     await request('order.resolve', {
       demo: true,
@@ -435,10 +445,10 @@ test('demo decisions and demo orders stay in memory, no live workspace or webhoo
       action: 'rework',
       note: '补充证据'
     })
-    assert.equal((await snapshot()).stats.needsYou, 0)
+    assert.equal((await snapshot()).stats.needsYou, 1)
     await request('demo.load')
     await request('order.resolve', { demo: true, revision: state.revision, id: '5017', action: 'cancel' })
-    assert.equal((await snapshot()).stats.needsYou, 1)
+    assert.equal((await snapshot()).stats.needsYou, 2)
     await request('demo.clear')
     assert.equal((await snapshot()).demo, false)
     await assert.rejects(request('order.create', { demo: true, revision: 0, title: 'stale demo' }))
@@ -1518,6 +1528,10 @@ for (const preset of ['semi-auto', 'auto'] as const) {
       })
       const template = readFileSync(new URL('./skills/relaypod-scheduler/SKILL.md', import.meta.url))
       assert.deepEqual(readFileSync(skill), template)
+      const prompt = bootstrap.calls[2].at(-2)!
+      assert.match(prompt, /source=relaypod.*intent=answer.*item show.*needs_you.*question.eventId.*in-progress.*--expected-version/)
+      assert.ok(prompt.includes('skills/relaypod-scheduler/SKILL.md'))
+      assert.ok(prompt.includes('node ' + cliArgument + ' --bot bot-a mise --json'))
       assert.deepEqual(bootstrap.calls, [
         ['webhooks', 'list', '--bot', botId, '--json'],
         ['automations', 'trigger-options', '--bot', botId, '--json'],
@@ -1531,11 +1545,9 @@ for (const preset of ['semi-auto', 'auto'] as const) {
           '--runs-in',
           'chat',
           '--on',
-          'webhook.call where="body.source = relaypod" pick=body.source,body.intent,body.orderId',
+          'webhook.call where="body.source = relaypod" pick=body.source,body.intent,body.orderId,body.title,body.difficulty,body.action,body.itemNumber,body.highRisk,body.questionEventId,body.note',
           '--prompt',
-          '收到 Relaypod 侧边栏唤醒事件。如本会话尚未读取过 skills/relaypod-scheduler/SKILL.md 请先读取；随后运行 node ' +
-            cliArgument +
-            ' --bot bot-a mise --json 检查待办与在途工单，按当前调度模式与护栏推进任务并向业主同步进展。',
+          prompt,
           '--json'
         ]
       ])
@@ -1575,7 +1587,7 @@ for (const preset of ['semi-auto', 'auto'] as const) {
       const current = statSync(skill).ino
       await request('bot.bootstrap', { botId, preset })
       assert.equal(statSync(skill).ino, current)
-      assert.equal(bootstrap.calls.filter((args) => args[0] === 'automations').length, 2)
+      assert.equal(bootstrap.calls.filter((args) => args[0] === 'automations' && args[1] !== 'list').length, 2)
       assert.deepEqual(
         files.map((file) => readFileSync(file)),
         contents
@@ -2114,7 +2126,7 @@ test('the frame language updates the status bar immediately, persists and locali
     await request('order.resolve', { demo: true, revision, id: '5017', action: 'rework', note: '原文 <img>' })
     await request('snapshot', { locale: 'ja' })
     const changed = await snapshot()
-    assert.equal(changed.stats.needsYou, 1)
+    assert.equal(changed.stats.needsYou, 2)
     assert.equal(changed.orders.find(o => o.id === '5017')?.lastAction?.summary, '原文 <img>')
     assert.ok(changed.orders.find(o => o.id === '5018')?.needsYouCard?.question.includes('承認'))
     await request('models', { locale: 'fr-FR' })
@@ -2240,4 +2252,64 @@ test('configuration RPC accepts bounded integers only, including zero retries', 
     const view = await snapshot()
     assert.equal(view.config.maxAutoRetries, 0)
     assert.deepEqual(view.concurrency, { limit: 6, active: 0, available: 6 })
+  }))
+
+test('local questions use the Bot key, share status counts and refuse observe, demo and stale answers', () =>
+  fixture(async ({ request, snapshot, runtime, calls, host, runtimeCalls, bootstrap }) => {
+    const botId = 'bot-a'
+    const question = {
+      itemNumber: 37, itemVersion: 4, eventId: 'e37', askedAt: '', gist: 'Explain', text: '',
+      decisions: [], links: []
+    }
+    runtime.items.push({ number: 37, status: 'needs_you', title: 'Open question', dispatchIds: [],
+      nativeQuestion: question })
+    const answers = [{ choices: [], text: 'Owner reply' }]
+    for (const mode of ['workflow', 'observe']) {
+      const before = await snapshot()
+      await request('bot.attach', { botId, mode, demo: false, revision: before.revision })
+      const view = await snapshot()
+      const input = { demo: false, revision: view.revision, sourceFile: view.stateFile, botId,
+        focusRevision: view.focusRevision, itemNumber: 37, questionEventId: 'e37', answers }
+      assert.equal(view.stats.needsYou, 1)
+      assert.match((host.callsOf('statusBar.update').at(-1) as { text: string }).text, /1 待确认/)
+      assert.deepEqual(view.liveBotWork?.items, [])
+      assert.deepEqual(view.orders[0].nativeQuestion, question)
+      assert.deepEqual(readState(view.stateFile).orders, [])
+      if (mode === 'observe') {
+        await assert.rejects(request('item.answer', input), /只读/)
+        continue
+      }
+      await request('webhook.save', { url: 'https://example.test/hook' })
+      await assert.rejects(request('item.answer', { ...input, questionEventId: 'e36' }))
+      assert.deepEqual(await request('item.answer', input), { sent: true })
+    }
+    const previous = [bootstrap.calls.length, runtimeCalls.length, calls.length]
+    await request('snapshot', { demoMode: true })
+    await request('bots', { refresh: true })
+    await request('models', { refresh: true })
+    await assert.rejects(request('item.answer', { demoMode: true }))
+    assert.deepEqual([bootstrap.calls.length, runtimeCalls.length, calls.length], previous)
+    assert.deepEqual(calls.filter(c => c === 'answer'), ['answer'])
+  }))
+
+test('slow local inventory finishes after the initial snapshot and requests a fresh frame', () =>
+  fixture(async ({ request, runtime, snapshot, timing, session }) => {
+    await request('bot.attach', { demo: false, revision: 0, botId: 'bot-a', mode: 'observe' })
+    let resume!: () => void
+    timing.wait = new Promise<void>(resolve => { resume = resolve })
+    const timeout = setTimeout(resume, 2000)
+    try {
+      const first = await snapshot()
+      assert.equal(first.liveBotWork?.stale, true)
+      runtime.items.push({ number: 7, title: 'Pending', status: 'needs_you', dispatchIds: [] })
+      const count = session.posts.length
+      resume()
+      await new Promise(resolve => setImmediate(resolve))
+      assert.ok(session.posts.slice(count).some(p => p.event === 'factory.updated'))
+      const next = await snapshot()
+      assert.equal(next.stats.needsYou, 1)
+    } finally {
+      clearTimeout(timeout)
+      resume()
+    }
   }))

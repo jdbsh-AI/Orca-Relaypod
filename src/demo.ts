@@ -20,8 +20,7 @@ export const demoSpaces: HostResult<'workspace.list'>['workspaces'] = [
   status: { state: id === '5016' ? 'done' : 'working', terminalCount: 1, unread: false, lastActivityAt: null }
 }))
 
-// Exercise real transitions while keeping the entire demo in worker memory.
-export function demoState(now = Date.now(), locale: Locale = 'zh'): FactoryState {
+export function demoConfig() {
   const config = defaultConfig()
   config.maxConcurrency = 4
   config.mergePolicy = 'auto-merge-after-review'
@@ -30,7 +29,12 @@ export function demoState(now = Date.now(), locale: Locale = 'zh'): FactoryState
     model: 'gemini-4-neon',
     efforts: ['low', 'medium', 'high', 'xhigh']
   })
-  let state = initialState(config)
+  return config
+}
+
+// Exercise real transitions while keeping the entire demo in worker memory.
+export function demoState(now = Date.now(), locale: Locale = 'zh'): FactoryState {
+  let state = initialState(demoConfig())
   const at = (days: number) => new Date(now - days * 86400000).toISOString()
   function create(id: string, title: string, difficulty: Difficulty, days = 0, highRisk = false) {
     const time = at(days)
@@ -111,6 +115,26 @@ export function demoState(now = Date.now(), locale: Locale = 'zh'): FactoryState
   review.start()
   state = transition(state, { id: '5022', at: at(0), type: 'submit', sha: 'e3005022ac' })
   create('5023', msg(locale, 'task5023'), 'medium')
+  state.orders.push({
+    id: '5024', title: msg(locale, 'demoQuestion'), stage: 'needs-you', orcaItemNumber: 5024,
+    tags: [], difficulty: 'medium', highRisk: false, createdAt: at(0), updatedAt: at(0),
+    history: [], reviews: [], consecutiveRejects: 0, circuitBroken: false,
+    nativeQuestion: {
+      itemNumber: 5024, itemVersion: 1, eventId: 'demo-event', askedAt: at(0),
+      gist: msg(locale, 'demoGist'), text: '',
+      links: [
+        { kind: 'dispatch', title: msg(locale, 'task5012'), ref: '', state: 'completed' },
+        { kind: 'pr', title: 'PR #24', ref: '', state: 'open' },
+        { kind: 'dispatch', title: msg(locale, 'task5023'), ref: '', state: 'working' }
+      ],
+      decisions: [{
+        question: msg(locale, 'demoScope'), multi: true,
+        replies: (['demoKeys', 'demoFilter', 'demoEmpty', 'demoTheme'] as const).map((key, i) => ({
+          label: msg(locale, key), detail: i ? '' : msg(locale, 'demoDetail'), recommended: i === 0
+        }))
+      }]
+    }
+  })
   // The state machine stores the legacy Chinese defaults. The demo is memory-only.
   for (const order of state.orders) {
     if (order.needsYouCard) order.needsYouCard = defaultNeedsYouCard(order, locale)
@@ -145,6 +169,8 @@ export function translateDemo(state: FactoryState, locale: Locale) {
           return initial ? { ...review, summary: initial.summary, feedback: initial.feedback } : review
         })
       }
+      if (order.nativeQuestion && sample.nativeQuestion)
+        translated.nativeQuestion = { ...sample.nativeQuestion, askedAt: order.nativeQuestion.askedAt }
       if (order.needsYouCard && sample.needsYouCard)
         translated.needsYouCard = sample.needsYouCard
       return translated

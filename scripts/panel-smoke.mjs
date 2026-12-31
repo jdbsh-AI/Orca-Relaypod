@@ -148,6 +148,11 @@ const stop = await install(
           result: { repos: [{ id: 'repo', path: dir, displayName: '<img src=x>' + 'project'.repeat(30) }] }
         }
       if (args[0] === 'webhooks') return { result: { hooks: hooks.filter((h) => h.botId === args[3]) } }
+      if (args[1] === 'list') {
+        const create = automationCalls.find(a => a[1] === 'create')
+        return { result: { automations: [{ id: 'a', botId: create[3],
+          on: create[create.indexOf('--on') + 1], prompt: create[create.indexOf('--prompt') + 1] }] } }
+      }
       automationCalls.push(args)
       if (args[1] === 'trigger-options') return { result: {} }
       assert.equal(args[1], 'create')
@@ -404,7 +409,7 @@ try {
       if (lang === 'en' && /\p{Script=Han}/u.test(content)) issues.push(content.match(/.{0,15}\p{Script=Han}.{0,15}/u)[0])
       if (lang === 'ja' && /调度|审查|配置页|审批|简体|载入|默认|工单|待你|刷新|已合并|预设|补充说明/.test(content))
         issues.push('Chinese copy in Japanese UI')
-      for (const el of document.querySelectorAll('button, .heat-grid, .heat-slot, .heat-cell, .heat-tick, .heat-legend, .role-head, .role-toggle strong, .question, .decision, .card, .row, .switch, .hub h2, .pill, .lane, dialog')) {
+      for (const el of document.querySelectorAll('.native-question, .native-link, .native-card textarea, button, .heat-grid, .heat-slot, .heat-cell, .heat-tick, .heat-legend, .role-head, .role-toggle strong, .question, .decision, .card, .row, .switch, .hub h2, .pill, .lane, dialog')) {
         if (!el.getClientRects().length || el.closest('[inert]')) continue
         const rect = el.getBoundingClientRect()
         const overflow = el.scrollWidth > el.clientWidth + 1 && !el.matches('.ellipsis:not(button)')
@@ -443,6 +448,20 @@ try {
           if (view === 'loop') {
             await p.waitForSelector('.decision:has-text("' + decision + '")')
             assert.equal(await p.locator('.decision .choice').count(), 6)
+            const native = p.locator('.native-card')
+            assert.equal(await native.locator('.native-option').count(), 4)
+            assert.equal(await native.locator('.native-option .amber').textContent(), '★')
+            const selected = native.locator('[aria-pressed=true]')
+            if (await selected.count() === 0) {
+              await native.locator('.native-option').first().click()
+              await native.locator('.native-option').last().click()
+              await native.locator('[data-action=nativeLinks]').click()
+              await native.locator('textarea').fill('Draft <img>')
+            }
+            assert.equal(await selected.count(), 2)
+            assert.equal(await native.locator('.native-link').count(), 3)
+            assert.equal(await native.locator('textarea').inputValue(), 'Draft <img>')
+            assert.ok(await native.locator('[data-action=nativeCopy]').isEnabled())
           }
           if (view === 'config') {
             assert.equal(await p.locator('select#githubRepos option[value="demo/board"]').count(), 1)
@@ -503,6 +522,22 @@ try {
             await tab('loop')
             assert.equal(await p.locator('.anomalies button').count(), 4)
             await layout('reconcile', tag, lang, theme, width)
+            if (tag === 'zh-CN' && theme === 'light' && width === 300) {
+              const native = p.locator('.native-card')
+              await native.locator('.native-option').first().click()
+              await native.locator('.native-option').last().click()
+              const field = native.locator('textarea')
+              await field.fill('Active draft <img>')
+              await field.evaluate(el => el.setSelectionRange(2, 5))
+              const previous = await p.evaluate(() => botTimer)
+              await p.waitForFunction(id => botTimer !== id && document.activeElement?.name === 'nativeText',
+                previous, { timeout: 8000 })
+              assert.equal(await field.inputValue(), 'Active draft <img>')
+              assert.deepEqual(await field.evaluate(el => [el.selectionStart, el.selectionEnd]), [2, 5])
+              assert.equal(await native.locator('[aria-pressed=true]').count(), 2)
+              assert.equal(await native.locator('img').count(), 0)
+              console.log('Native Needs you live 5s poll, text selection, multi-select and escaping PASS')
+            }
             await tab('map')
             await click('.role-toggle[data-value=reviewer]')
             await click('#threads-reviewer [data-action=steer]')
@@ -526,7 +561,7 @@ try {
         await tab('map')
       }
     }
-    console.log(tag, '→', lang, 'DPR', deviceScaleFactor, 'Map/Loop/Config/dialog/local + remote guide/preview/connected/steer/reconcile, light + dark, 300/320/380 PASS')
+    console.log(tag, '→', lang, 'DPR', deviceScaleFactor, 'Map/Loop/native multi-select/Config/dialog/local + remote guide/preview/connected/steer/reconcile, light + dark, 300/320/380 PASS')
   }
   // Switch languages while editing. No submit, setting change or live webhook is needed.
   await tab('loop')
@@ -725,7 +760,7 @@ try {
   await p.fill('input[name=note][data-id="5017"]', note)
   await click('[data-action="resolve"][data-value="cancel"]')
   await p.waitForSelector('.cancel-check:visible')
-  assert.equal((await requests['factory.snapshot']()).stats.needsYou, 2)
+  assert.equal((await requests['factory.snapshot']()).stats.needsYou, 3)
   await click('.cancel-check:visible [data-action=keep]')
   await click('[data-action="resolve"][data-value="approve"]')
   await p.waitForSelector('#toast:has-text("已记录裁决")')
@@ -735,7 +770,7 @@ try {
   await click('[data-action="resolve"][data-value="cancel"]')
   await click('.cancel-check:visible [data-action=confirmCancel]')
   await p.waitForSelector('.decision', { state: 'detached' })
-  assert.equal((await requests['factory.snapshot']()).stats.needsYou, 0)
+  assert.equal((await requests['factory.snapshot']()).stats.needsYou, 1)
   await click('[data-action="new"]')
   await p.fill('input[name=title]', '<img src=x onerror=alert(1)>'.repeat(6))
   await click('dialog .primary')

@@ -6,10 +6,11 @@ import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import { liveWorkerStates, safeBotId, validGithubRepo, validateGithubIntake } from './core/store.ts'
+import { nativeQuestion } from './native-question.ts'
 import { webhookBody } from './remote-ledger.ts'
 import { validEnvironment } from './core/types.ts'
 export { validEnvironment }
-import type { AttachedBot, BotLocation, RemoteCommand, GithubIntakeConfig } from './core/types.ts'
+import type { AnswerCommand, AttachedBot, BotLocation, RemoteCommand, GithubIntakeConfig } from './core/types.ts'
 import { promisify } from 'node:util'
 import { check, field, parseModels } from './core/effort-router.ts'
 
@@ -316,7 +317,11 @@ function parseItem(row: BotRow) {
   for (const link of links ?? []) {
     if (link?.kind === 'dispatch') ids.push(dispatchRef(link.ref))
   }
-  return { number, title: title.trim(), status, dispatchIds: ids.filter((id): id is string => !!id) }
+  const question = status === 'needs_you' ? nativeQuestion(row, number) : undefined
+  return {
+    number, title: title.trim(), status, ...(question && { nativeQuestion: question }),
+    dispatchIds: ids.filter((id): id is string => !!id)
+  }
 }
 
 export { liveWorkerStates }
@@ -341,38 +346,60 @@ export function parseWorker(row: BotRow) {
   }
 }
 
+type ListQuery = (args: string[], timeout: number) => Promise<unknown>
+type ListResult = { ok?: unknown; result?: BotRow } | null
+
+// Both transports use one deadline for the complete list, including pagination.
+export async function listBotItems(query: ListQuery, id: string, name: string, remote = false) {
+  const budget = remote ? 3000 : 2500
+  const end = Date.now() + budget
+  const rows: unknown[] = []
+  const visited = new Set<string>()
+  let cursor = ''
+  do {
+    const remaining = cursor ? end - Date.now() : budget
+    check(remaining > 0 && rows.length < 5000, 'Item 清单不完整')
+    const data = await query([
+      'bot', 'item', 'list', '--bot', id, ...(remote ? ['--all'] : []),
+      ...(cursor ? ['--cursor', cursor] : []), '--json'
+    ], remaining) as ListResult
+    const page = data?.result
+    check(page && Array.isArray(page.items) && !page.stale &&
+      (remote ? data?.ok !== false && (!page.botId || page.botId === id) : data?.ok === true && page.botId === id) &&
+      (page.botName === undefined || page.botName === name), 'Item 目录无效')
+    rows.push(...page.items)
+    const next = page.nextCursor
+    if (!next) {
+      check(!page.hasMore && !page.truncated, 'Item 清单不完整')
+      break
+    }
+    check(field(next, 1024) && !/^-|[\x00-\x1f]/.test(next) && !visited.has(next) &&
+      visited.size < 100, 'Item 分页无效')
+    visited.add(next)
+    cursor = next
+  } while (cursor)
+  return rows
+}
+
 // Cache only the current directory identity. The two commands can fail independently.
-export function createBotRuntimeLoader(
-  query: (args: string[], timeout: number) => Promise<unknown> = queryLocalCli
-) {
+export function createBotRuntimeLoader(query: ListQuery = queryLocalCli) {
   function reader(name: string, id: string) {
-    async function rows<T>(kind: 'item' | 'work', parse: (row: BotRow) => T | undefined) {
-      const data = (await query(['bot', kind, 'list', '--bot', name, '--json'], 2500)) as {
-        ok?: unknown
-        result?: BotRow
-      } | null
+    async function work() {
+      const data = await query(['bot', 'work', 'list', '--bot', name, '--json'], 2500) as ListResult
       const result = data?.result
-      check(
-        data?.ok === true &&
-          result &&
-          Array.isArray(result.items) && !result.truncated && !result.nextCursor && !result.hasMore &&
-          (result.botName === name || (kind === 'work' && result.botName === undefined)) &&
-          (result.botId === id || (kind === 'work' && result.botId === undefined)),
-        'Bot 运行状态无效'
-      )
-      const records: T[] = []
-      for (const row of result.items) {
-        if (!row || typeof row !== 'object' || Array.isArray(row)) continue
-        const value = parse(row)
-        if (value !== undefined) records.push(value)
-      }
-      return records
+      check(data?.ok === true && result && Array.isArray(result.items) &&
+        !result.stale && !result.truncated && !result.nextCursor && !result.hasMore &&
+        (result.botName === name || result.botName === undefined) &&
+        (result.botId === id || result.botId === undefined), 'Bot 运行状态无效')
+      return (result.items as unknown[]).flatMap(row =>
+        row && typeof row === 'object' ? parseWorker(row as BotRow) ?? [] : [])
     }
     return cached(
       async () => {
         const [items, workers] = await Promise.allSettled([
-          rows('item', parseItem),
-          rows('work', parseWorker)
+          listBotItems(query, id, name).then(rows =>
+            rows.flatMap(row => row && typeof row === 'object' ? parseItem(row as BotRow) ?? [] : [])),
+          work()
         ])
         return {
           items: items.status === 'fulfilled' ? items.value : [],
@@ -396,7 +423,8 @@ export function createBotRuntimeLoader(
       id = matches[0].id
     }
     check(safeBotId(id), 'Bot 编号无效')
-    if (current?.name !== name || current.id !== id) current = { name, id, read: reader(name, id) }
+    // A write-time verification must not join a poll that started before the click.
+    if (refresh || current?.name !== name || current.id !== id) current = { name, id, read: reader(name, id) }
     return (await current.read(refresh)).value
   }
 }
@@ -886,7 +914,7 @@ export function webhookUrl(input: unknown) {
   return url.href
 }
 
-export async function trigger(url: string, intent: 'test' | 'wake' | RemoteCommand) {
+export async function trigger(url: string, intent: 'test' | 'wake' | RemoteCommand | AnswerCommand) {
   try {
     const response = await fetch(webhookUrl(url), {
       method: 'POST',
