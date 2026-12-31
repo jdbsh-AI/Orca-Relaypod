@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "relaypod",
   "name": "Relaypod",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Five-role AI software factory sidebar for Orca: track planning, isolated Worktree development, cross-model blind review, acceptance and paired remote Bot orchestration (EN / ZH / JA).",
   "author": { "name": "jdbsh-AI", "url": "https://github.com/jdbsh-AI" },
   "repository": "https://github.com/jdbsh-AI/Orca-Relaypod",

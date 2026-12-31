@@ -39,6 +39,7 @@ import {
   parseBots,
   cached,
   locateCli,
+  queryLocalCli,
   revealBoard,
   webhookUrl,
   trigger
@@ -524,7 +525,7 @@ test('fixed role depths agree across Mise routes, including omission, without ch
   }
 })
 
-test('worker navigation uses bounded identifiers and only the explicit CLI confirmation', async () => {
+test('worker navigation uses bounded identifiers and honors the CLI focus result', async () => {
   const calls = []
   const query = async (args) => {
     calls.push(args)
@@ -550,8 +551,7 @@ test('worker navigation uses bounded identifiers and only the explicit CLI confi
     }
   }
   assert.deepEqual(await inspectWorkerHandle('ctx_A-1', query), {
-    agentTerminalHandle: null,
-    sessionId: 'chat-1',
+    handles: ['orca_session_id:chat-1', 'orca_session_id:other', 'structworker_test'],
     surface: 'background',
     released: true,
     worktreeId: '/repo'
@@ -559,7 +559,7 @@ test('worker navigation uses bounded identifiers and only the explicit CLI confi
   assert.equal(await loadBotHomeSession('Bot', query), 'current')
   assert.deepEqual(await switchTerminal('term_t1', query), { navigated: true })
   assert.deepEqual(calls, [
-    ['orchestration', 'worker-show', '--dispatch', 'ctx_A-1', '--json', '--full'],
+    ['orchestration', 'worker-show', '--dispatch', 'ctx_A-1', '--full', '--json'],
     ['bot', 'chats', '--bot', 'Bot', '--json'],
     ['terminal', 'switch', '--terminal', 'term_t1', '--json']
   ])
@@ -567,7 +567,7 @@ test('worker navigation uses bounded identifiers and only the explicit CLI confi
     await assert.rejects(inspectWorkerHandle(id, query))
   for (const handle of [
     'term_',
-    'structworker_test',
+    'structworker_',
     'structworker_;id',
     'orca_session_id:--all',
     'active',
@@ -594,7 +594,7 @@ test('worker navigation uses bounded identifiers and only the explicit CLI confi
         }
       }
     })),
-    { agentTerminalHandle: null, worktreeId: null, sessionId: 'chat_2', surface: null, released: false }
+    { handles: ['orca_session_id:chat_2'], worktreeId: null, surface: null, released: false }
   )
 })
 
@@ -702,13 +702,15 @@ test('GitHub probes cache by Bot, deduplicate origin, verify ownership, isolate 
     calls.push(args)
     if (args[0] === 'repo' && offline) throw Error('timeout')
     return { result: { repos, connected: ['github'], automations } }
-  })
+  }, undefined, async () => [])
   for (const bad of ['--bot', 'bad;echo', 'bad\nname', 'bad"']) await assert.rejects(load('A', bad))
   assert.equal(calls.length, 0)
   const status = await load('A', '调度 Bot', 'personal')
   assert.deepEqual(status, {
     connected: true,
     stale: false,
+    accounts: ['z', 'a'],
+    repoEntries: ['a', 'z'].map(owner => ({ owner, nameWithOwner: owner + '/' + owner, source: 'orca-repo' })),
     repoCandidates: ['a/a', 'z/z'],
     managedAutomation: { id: 'managed', name, enabled: false }
   })
@@ -716,7 +718,8 @@ test('GitHub probes cache by Bot, deduplicate origin, verify ownership, isolate 
   assert.deepEqual(calls, [
     ['automations', 'trigger-options', '--bot', '调度 Bot', '--json'],
     ['repo', 'list', '--json'],
-    ['automations', 'list', '--json']
+    ['automations', 'list', '--json'],
+    ['bot', 'connectors', '--json']
   ])
   offline = true
   const other = await load('B', 'Bot', 'managed')
@@ -957,4 +960,151 @@ test('a planning blocker resumes planning only and a manual retry cannot renew a
   assert.equal(failed.autoRetries, 1)
   assert.equal(failed.stage, 'needs-you')
   assert.equal(failed.history.at(-1).failureKind, 'transient_retryable')
+})
+
+test('worker-show supports structured pane and resource identifiers and rejects conflicting dispatches', async () => {
+  const inspect = result => inspectWorkerHandle('ctx_a', async () => ({ ok: true, result }))
+  const dispatch = { id: 'ctx_a', assigneePaneKey: 'structured-agent-session-session-1:pane-2',
+    assigneeHandle: 'structworker_one' }
+  const terminalResource = { endpointIncarnation: 'structured:session-2', terminalHandle: 'term_two' }
+  assert.deepEqual((await inspect({ dispatch, terminalResource })).handles,
+    ['orca_session_id:session-1', 'orca_session_id:session-2', 'structworker_one', 'term_two'])
+  await assert.rejects(inspect({ worker: { dispatchId: 'ctx_b' }, dispatch }))
+  await assert.rejects(inspect({ worker: { dispatchId: 'ctx_a' }, dispatch: { id: 'ctx_b' } }))
+  for (const [response, navigated] of [
+    [{ ok: true, result: { focus: { navigated: false }, navigated: true } }, false],
+    [{ ok: true, result: { navigated: false } }, false],
+    [{ ok: false, result: { focus: { navigated: true } } }, false],
+    [{ ok: true, result: {} }, true],
+    [{ ok: true, result: { focus: { navigated: true } } }, true]
+  ]) assert.deepEqual(await switchTerminal('structworker_one', async () => response), { navigated })
+})
+
+test('connected GitHub scopes owners, merges sources and refreshes only on request or TTL expiry', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 })
+  let connected = true, fail = false
+  const calls = []
+  const cli = async args => {
+    if (args[0] === 'bot') {
+      assert.deepEqual(args, ['bot', 'connectors', '--json'])
+      return { result: { bot: 'Alpha', workspaces: [
+        { source: 'github', label: 'Studio' }, { source: 'github', label: '--bad' },
+        { source: 'other', label: 'skip' }
+      ] } }
+    }
+    if (args[0] === 'repo') return { result: { repos: [
+      { gitUsername: 'team', gitRemoteIdentity: { canonicalKey: 'github.com/Team/Kit' } },
+      { server: 'elsewhere', remoteUrl: 'https://github.com/skip/skip' }
+    ] } }
+    if (args[1] === 'trigger-options') return { result: { connected: connected ? ['github'] : [] } }
+    return { result: { automations: [{
+      bot: { botId: 'one' }, id: 'rule', name: 'Relaypod · GitHub 自动调度', enabled: true,
+      on: [{ source: 'github', names: { ref: 'Bound/App' } }]
+    }] } }
+  }
+  const gh = async owner => {
+    calls.push(owner)
+    if (fail) throw Error('private stderr')
+    return [
+      { nameWithOwner: 'team/kit', isPrivate: true }, { nameWithOwner: 'foreign/secret' },
+      { nameWithOwner: 'studio/older', updatedAt: '2025-01-01' },
+      { nameWithOwner: 'Studio/New', updatedAt: '2026-01-01', isPrivate: true, secret: 'private stderr' }
+    ]
+  }
+  const { loadBotGithubStatus: load } = createGithubBridge(cli, undefined, gh)
+  const status = await load('one', 'Alpha')
+  assert.deepEqual(calls, ['Studio', 'Team', 'Bound'])
+  assert.deepEqual(status.accounts, calls)
+  assert.deepEqual(status.repoCandidates, ['Bound/App', 'Team/Kit', 'Studio/New', 'studio/older'])
+  assert.deepEqual(status.repoEntries.map(r => r.source), ['managed', 'orca-repo', 'gh', 'gh'])
+  assert.equal(status.repoEntries[1].isPrivate, true)
+  assert.doesNotMatch(JSON.stringify(status), /foreign|stderr|skip/)
+  t.mock.timers.tick(20000)
+  await load('one', 'Alpha')
+  await load('one', 'Alpha', 'rule', 'save')
+  assert.equal(calls.length, 3)
+  t.mock.timers.tick(121000)
+  await load('one', 'Alpha')
+  assert.equal(calls.length, 6)
+  fail = true
+  assert.deepEqual((await load('one', 'Alpha', null, 'refresh')).repoCandidates, ['Bound/App', 'Team/Kit'])
+  assert.equal(calls.length, 9)
+  connected = false
+  assert.deepEqual((await load('one', 'Alpha', null, 'refresh')).repoCandidates, [])
+  assert.equal(calls.length, 9)
+})
+
+test('connector identity mismatch is ignored, unscoped gh is local only and paired owners stay isolated', async () => {
+  const calls = []
+  const gh = async owner => { calls.push(owner); return [{ nameWithOwner: (owner ?? 'Local') + '/more' }] }
+  const data = { connected: ['github'], repos: [], automations: [], bot: 'Other',
+    workspaces: [{ source: 'github', label: 'Unrelated' }] }
+  const cli = async () => ({ result: data })
+  const local = createGithubBridge(cli, undefined, gh)
+  assert.deepEqual((await local.loadBotGithubStatus('one', 'Alpha')).accounts, ['Local'])
+  const remote = createGithubBridge(cli, { id: 'one', environment: 'Paired' }, gh)
+  assert.deepEqual((await remote.loadBotGithubStatus('one', 'Alpha')).repoCandidates, [])
+  data.repos = [{ gitRemoteIdentity: { canonicalKey: 'github.com/Team/Box' }, gitUsername: 'Builder' }]
+  const status = await remote.loadBotGithubStatus('one', 'Alpha', null, 'refresh')
+  assert.deepEqual(calls, [undefined, 'Team', 'Builder'])
+  assert.deepEqual(status.repoCandidates, ['Team/Box', 'Builder/more', 'Team/more'])
+})
+
+test('gh executable receives only read-only argv, and missing CLI keeps the registered repository', async t => {
+  const bin = githubFixture(t)
+  const path = process.env.PATH
+  t.after(() => { process.env.PATH = path })
+  process.env.PATH = bin
+  const cli = async () => ({ result: {
+    connected: ['github'], repos: [{ gitRemoteIdentity: { remoteUrl: 'https://github.com/Studio/Kit.git' } }],
+    automations: []
+  } })
+  const { loadBotGithubStatus: load } = createGithubBridge(cli, { id: 'one', environment: 'Paired' })
+  assert.deepEqual((await load('one', 'Alpha')).repoCandidates, ['Studio/Kit'])
+  writeFileSync(join(bin, 'gh'), `#!/bin/sh
+[ "$#" = 7 ] && [ "$*" = "repo list Studio --limit 100 --json nameWithOwner,isPrivate,updatedAt" ] || exit 1
+echo '[{"nameWithOwner":"Studio/hidden","isPrivate":true,"description":"omit"}]'
+`, { mode: 0o700 })
+  const result = await load('one', 'Alpha', null, 'refresh')
+  assert.deepEqual(result.repoCandidates, ['Studio/Kit', 'Studio/hidden'])
+  assert.equal(result.repoEntries[1].isPrivate, true)
+  assert.doesNotMatch(JSON.stringify(result), /omit/)
+})
+
+test('distinct Bot catalogs stay scoped and exclude usernames from non-GitHub remotes', async () => {
+  const owners = []
+  const cli = async () => ({ result: { connected: ['github'], automations: [], repos: [
+    { gitUsername: 'skip', gitRemoteIdentity: { canonicalKey: 'git.example/skip/repo' } },
+    { gitUsername: 'one' }, { gitUsername: 'two' }, { gitUsername: 'three' }, { gitUsername: 'four' }
+  ] } })
+  const { loadBotGithubStatus: load } = createGithubBridge(cli, undefined, async owner => {
+    owners.push(owner)
+    return [{ nameWithOwner: owner + '/repo' }]
+  })
+  await Promise.all([load('a', 'A'), load('a', 'A')])
+  await load('b', 'B')
+  await load('a', 'A')
+  assert.deepEqual(owners, ['one', 'two', 'three', 'one', 'two', 'three'])
+})
+
+test('Orca nonzero exit retains only a safe diagnostic code, never stdout, stderr or an untrusted code', async t => {
+  const cli = join(githubFixture(t), 'fixture')
+  const previous = process.env.ORCA_CLI_COMMAND
+  t.after(() => {
+    if (previous === undefined) delete process.env.ORCA_CLI_COMMAND
+    else process.env.ORCA_CLI_COMMAND = previous
+  })
+  process.env.ORCA_CLI_COMMAND = cli
+  for (const code of ['invalid_argument', 'not_found', 'sensitive']) {
+    writeFileSync(cli, `#!/bin/sh
+echo '{"ok":false,"error":{"code":"${code}","message":"private"}}'
+echo sensitive >&2
+exit 2
+`, { mode: 0o700 })
+    await assert.rejects(queryLocalCli(['fixture', '--json']), error => {
+      assert.equal(error.code, code === 'sensitive' ? undefined : code)
+      assert.doesNotMatch(error.message + JSON.stringify(error), /sensitive|private/)
+      return true
+    })
+  }
 })

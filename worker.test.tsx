@@ -129,6 +129,7 @@ async function setup(
     writes: [] as string[][]
   }
   const bridge = createGithubBridge(async (args) => {
+    if (args[1] === 'connectors') return { result: {} }
     if (args[0] === 'repo') return { result: { repos: [] } }
     if (args[1] === 'trigger-options') {
       github.probes++
@@ -149,7 +150,7 @@ async function setup(
     row.enabled = !args.includes('--disabled')
     if (args[1] === 'create') github.rows.push(row)
     return { result: { automation: row } }
-  })
+  }, undefined, async () => [])
   const bootstrap = {
     calls: [] as string[][],
     hooks: [] as {
@@ -214,15 +215,15 @@ async function setup(
           api,
           {
             ...bridge,
+            listGhRepos: async () => [],
             queryCli,
             loadBotHomeSession: async () => navigation.home,
             inspectWorkerHandle: async (id) => {
               navigation.inspected.push(id)
               return {
-                sessionId: 'chat-123',
+                handles: ['orca_session_id:chat-123', navigation.handle],
                 surface: 'background',
                 released: navigation.released,
-                agentTerminalHandle: navigation.handle,
                 worktreeId: navigation.tree
               }
             },
@@ -497,6 +498,7 @@ test('last known public model metadata survives a provider outage', async () => 
     {
       default: async (orca: OrcaWorkerApi) => {
         stop = await worker.install(orca, {
+          listGhRepos: async () => [],
           queryCli: async () => {
             throw Error('not expected')
           },
@@ -1159,7 +1161,7 @@ test('focus confirms the terminal first, then CLI navigation, then a real worksp
       workspaceName: 'Main',
       reason: 'background'
     })
-    assert.deepEqual(navigation.switches, ['orca_session_id:chat-123', 'orca_session_id:chat-123'])
+    assert.deepEqual(navigation.switches, ['orca_session_id:chat-123', 'orca_session_id:chat-123', 'structworker_123'])
     assert.deepEqual(await request('worker.focus', { workspaceId: '/repo/' }), {
       switched: 'workspace',
       workspaceName: 'Main',
@@ -1249,6 +1251,8 @@ test('GitHub saves create, edit and disable only the current Bot managed automat
       connected: true,
       stale: false,
       managedAutomation: null,
+      accounts: [],
+      repoEntries: [],
       repoCandidates: []
     })
     assert.equal(github.writes.length, 0)
@@ -1364,7 +1368,7 @@ test('GitHub save rejects invalid, disconnected, stale, read-only and demo reque
     assert.equal(existsSync(stateFile + '.lock'), false)
     const probes = github.probes
     await request('demo.load')
-    assert.equal((await snapshot()).githubStatus, null)
+    assert.deepEqual((await snapshot()).githubStatus?.accounts, ['demo'])
     await assert.rejects(request('github.save', { ...input, demo: true }), /演示/)
     assert.equal(github.probes, probes)
     assert.equal(github.writes.length, 1)
@@ -1527,7 +1531,7 @@ for (const preset of ['semi-auto', 'auto'] as const) {
           '--runs-in',
           'chat',
           '--on',
-          'webhook.call where=body.source=relaypod pick=body.source,body.intent,body.orderId',
+          'webhook.call where="body.source = relaypod" pick=body.source,body.intent,body.orderId',
           '--prompt',
           '收到 Relaypod 侧边栏唤醒事件。如本会话尚未读取过 skills/relaypod-scheduler/SKILL.md 请先读取；随后运行 node ' +
             cliArgument +

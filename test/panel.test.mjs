@@ -785,7 +785,7 @@ test('role gear uses self-contained SVG layers animated only on working cards', 
 test('GitHub intake is scoped to the attached workflow Bot and escapes every dynamic field', async () => {
   const attachedBot = { botId: 'bot', name: 'Bot', mode: 'workflow' }
   const attack = '"><img src=x onerror=alert(1)>'
-  const connected = { connected: true, repoCandidates: ['org/repo', attack], managedAutomation: null }
+  const connected = { connected: true, accounts: [attack], repoCandidates: ['org/repo', attack], managedAutomation: null }
   const open = async (config, githubStatus = connected, demo = false) => {
     const frame = await mount({ config, githubStatus, demo })
     frame.click({ action: 'tab', value: 'config' })
@@ -805,7 +805,7 @@ test('GitHub intake is scoped to the attached workflow Bot and escapes every dyn
   assert.doesNotMatch(disconnected, /saveGithub/)
   const html = await open({ attachedBot })
   assert.match(html, /启用 GitHub 自动调度.*未配置.*保存 GitHub 调度/s)
-  assert.match(html, /<datalist id="githubRepos"><option value="org\/repo"/)
+  assert.match(html, /<select id="githubRepos"[^]*<option value="org\/repo"/)
   assert.match(html, /&quot;&gt;&lt;img/)
   assert.equal(html.match(/type="checkbox" checked/g).length, 2)
   for (const enabled of [true, false]) {
@@ -817,7 +817,7 @@ test('GitHub intake is scoped to the attached workflow Bot and escapes every dyn
     assert.equal(edited.includes('id="githubEnabled" type="checkbox" checked'), enabled)
     assert.match(edited, /id="githubPr" type="checkbox" checked/)
     assert.doesNotMatch(edited, /<img|id="githubIssue" type="checkbox" checked/)
-    assert.equal(edited.match(/&quot;&gt;&lt;img/g).length, 3)
+    assert.equal(edited.match(/&quot;&gt;&lt;img/g).length, 5)
   }
 })
 
@@ -1251,4 +1251,93 @@ test('only live Worker rows expose steering and Loop escapes anomaly titles and 
   const index = frame.requests.indexOf('factory.order.reconcile')
   assert.equal(frame.payloads[index].expectedRevision, 0)
   assert.equal(frame.payloads[index].id, id)
+})
+
+test('remote Map and Loop scope navigation to the board and keep tabs responsive', async () => {
+  const environment = 'Paired'
+  const attachedBot = { botId: 'paired', mode: 'observe', name: 'Test', transport: 'remote-items', environment }
+  const worker = { kind: 'worker', title: 'Run', state: 'working', dispatchId: 'ctx_r', terminalId: null,
+    workspaceId: 'wt' }
+  const order = { id: 'one', stage: 'building', title: 'Run', difficulty: 'medium', dispatchId: 'ctx_r',
+    worktree: { workspaceId: 'wt', name: 'tree "<img>' }, worktreeStillAlive: false }
+  const pending = { 'factory.order.openWorkspace': Promise.withResolvers() }
+  const frame = await mount({ config: { attachedBot }, roleThreads: { developer: [worker] },
+    workspaces: [{ id: 'wt', name: 'tree', kind: 'worktree', active: true }],
+    orders: [order, { ...order, id: 'two', worktree: null }], focusResult: { switched: 'thread' }, pending })
+  const button = () => frame.main.innerHTML.match(/<button [^>]*data-action="workspace"[^>]*>/)?.[0]
+  assert.ok(button())
+  assert.doesNotMatch(button(), /disabled/)
+  frame.click({ action: 'workspace', value: 'wt' })
+  assert.equal(frame.requests.at(-1), 'factory.order.openWorkspace')
+  assert.deepEqual({ ...frame.payloads.at(-1) }, { environment, locale: 'zh', workspaceId: 'wt' })
+  frame.click({ action: 'tab', value: 'loop' })
+  assert.match(frame.main.innerHTML, /data-action="workspace"[^>]*data-id="one"/)
+  assert.match(frame.main.innerHTML, /data-action="workspace"[^>]*data-id="two"/)
+  assert.doesNotMatch(button(), /disabled|<img>/)
+  pending['factory.order.openWorkspace'].resolve({ switched: 'thread' })
+  await new Promise(setImmediate)
+  for (const click of [{ action: 'workspace', id: 'one', value: 'wt' }, { action: 'workspace', id: 'two' },
+    { action: 'focus', value: 'developer', id: '0' }]) {
+    frame.click(click)
+    await new Promise(setImmediate)
+    assert.equal(frame.requests.at(-1), 'factory.worker.focus')
+    assert.equal(frame.payloads.at(-1).environment, environment)
+    assert.equal(frame.payloads.at(-1).dispatchId, 'ctx_r')
+    assert.equal(frame['#toast'].textContent, '已切换至对应线程')
+  }
+})
+
+test('remote Config and both header shortcuts send the same scoped save request', async () => {
+  const attachedBot = { botId: 'paired', environment: 'Paired', transport: 'remote-items', mode: 'workflow' }
+  const frame = await mount({ config: { attachedBot } })
+  for (const [key, value] of [['mode', 'auto'], ['mergePolicy', 'auto-merge-after-review']]) {
+    frame.click({ action: 'switch', key, value })
+    await new Promise(setImmediate)
+  }
+  frame.click({ action: 'tab', value: 'config' })
+  await new Promise(setImmediate)
+  frame.events.submit({ preventDefault() {} })
+  await new Promise(setImmediate)
+  const saves = frame.payloads.filter((_, i) => frame.requests[i] === 'factory.config.save')
+  assert.equal(saves.length, 3)
+  assert.equal(saves[0].config.mode, 'auto')
+  assert.equal(saves[1].config.mergePolicy, 'auto-merge-after-review')
+  assert.ok(saves[2].config.roles.developer)
+  for (const request of saves) {
+    assert.equal(request.environment, attachedBot.environment)
+    assert.equal(request.demo, false)
+    assert.equal(request.revision, frame.snapshot.revision)
+  }
+})
+
+test('GitHub picker mirrors manual edits and preserves draft revision across repo refresh', async () => {
+  const frame = await mount({
+    config: { attachedBot: { botId: 'bot', name: 'Bot', mode: 'workflow' },
+      githubIntake: { repo: 'ORG/REPO', enabled: true, events: ['issue_opened'] } },
+    githubStatus: { connected: true, accounts: ['Org'], repoCandidates: ['org/repo'],
+      repoEntries: [{ nameWithOwner: 'org/repo', source: 'orca-repo', isPrivate: true }] }
+  })
+  frame.click({ action: 'tab', value: 'config' })
+  assert.match(frame.main.innerHTML, /Org[^]*refreshGithub[^]*value="org\/repo" selected[^]*私有[^]*工作区/)
+  await new Promise(setImmediate)
+  const picker = { id: 'githubRepos', value: 'org/repo' }
+  const input = { id: 'githubRepo', value: '' }
+  Object.assign(frame.elements, {
+    '#githubRepos': picker, '#githubRepo': input, '#githubEnabled': { checked: true },
+    '#githubIssue': { checked: true }, '#githubPr': { checked: false }, '#githubAuthor': { value: '' }
+  })
+  frame.events.input({ target: picker })
+  assert.equal(input.value, 'org/repo')
+  input.value = 'org/custom'
+  frame.events.input({ target: input })
+  assert.equal(picker.value, '')
+  frame.snapshot.revision++
+  frame.click({ action: 'refreshGithub' })
+  await new Promise(setImmediate)
+  assert.equal(frame.payloads.at(-1).refreshGithub, true)
+  frame.click({ action: 'tab', value: 'loop' })
+  frame.click({ action: 'tab', value: 'config' })
+  assert.match(frame.main.innerHTML, /id="githubRepo"[^>]+value="org\/custom"/)
+  frame.click({ action: 'saveGithub' })
+  assert.equal(frame.payloads[frame.requests.indexOf('factory.github.save')].revision, 0)
 })

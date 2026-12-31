@@ -14,12 +14,26 @@ import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { botFolder, bundledCli, cached, cliCommand, localRecord, queryLocalCli } from './bridge.ts'
+import {
+  botFolder,
+  bundledCli,
+  cached,
+  cliCommand,
+  findManaged,
+  localRecord,
+  queryLocalCli,
+  safeCliCode,
+  remoteGithubPrompt
+} from './bridge.ts'
 import { check, field } from './core/effort-router.ts'
 import { botStatePath, readState, safeBotId } from './core/store.ts'
 import type { BootstrapAutomation, BotBootstrap, FactoryConfig } from './core/types.ts'
 
 const wakeName = 'Relaypod 调度唤醒'
+// --on is one argv element. The CLI parses the quoted, space-separated where expression itself.
+const wakeRule = 'webhook.call where="body.source = relaypod" pick=body.source,body.intent,body.orderId'
+const remoteWakeRule = wakeRule + ',body.title,body.difficulty,body.action,body.itemNumber,body.highRisk,body.note'
+
 const controls = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/
 const hash = (data: Buffer) => createHash('sha256').update(data).digest('hex')
 
@@ -164,16 +178,72 @@ export function remotePolicy(config: FactoryConfig) {
   return [rules, JSON.stringify({ mode, mergePolicy, maxReviewRounds, maxConcurrency, maxAutoRetries, roles: workers })].join('\n')
 }
 
+type PolicyRow = {
+  id: string
+  name?: string
+  prompt?: string
+  botId?: string
+  bot?: { botId?: string; on?: unknown }
+  on?: unknown
+  enabled?: boolean
+}
+
+function wakeEvent(on: unknown): boolean {
+  if (Array.isArray(on)) return on.some(wakeEvent)
+  if (typeof on === 'string')
+    return /^webhook\.call\s+where=(?:body\.source=relaypod|"body\.source = relaypod")(?:\s|$)/.test(on)
+  if (!on || typeof on !== 'object') return false
+  const event = on as { source?: string; event?: string; where?: unknown; filters?: { where?: unknown } }
+  return event.source === 'webhook' && event.event === 'call' &&
+    relaypodFilter(event.where ?? event.filters?.where)
+}
+
+function policyInventory(botId: string, hook: BootstrapAutomation, rows: PolicyRow[]) {
+  const owned = rows.filter(r => (r.bot?.botId ?? r.botId) === botId)
+  // The hook index can lag the automation list. A same-name scheduled job is not a wake rule.
+  const wakes = owned.filter(r => {
+    const on = r.on ?? r.bot?.on
+    return on == null ? r.id === hook.automationId : wakeEvent(on)
+  })
+  const wake = wakes[0]
+  const managed = findManaged(owned, botId)
+  const github = managed && owned.find(r => r.id === managed.id)
+  check(wakes.length <= 1 && (!hook.exists || (wake && wake.id === hook.automationId)) &&
+    (!wake || (safeBotId(wake.id) && wake.id !== github?.id)) &&
+    new Set(rows.map(r => r.id)).size === rows.length, '无法核验远端规则')
+  return { wake, github }
+}
+
+type SyncStage = 'syncList' | 'syncCreate' | 'syncEdit' | 'syncGithub' | 'syncVerify' | 'syncBinding' | 'syncModel'
+
+export class PolicySyncError extends Error {
+  readonly stage: SyncStage
+  readonly suffix: string
+  constructor(stage: SyncStage, error: unknown) {
+    super(stage)
+    this.stage = stage
+    const code = safeCliCode(error)
+    this.suffix = code ? ' (' + code + ')' : ''
+  }
+  localized(locale: Locale) {
+    return msg(locale, this.stage) + this.suffix
+  }
+}
+
 export function createBootstrapBridge(query = queryLocalCli, environment?: string) {
-  let synchronized: { id: string; prompt: string } | undefined
-  const policies = cached(async () => {
+  async function listPolicies(): Promise<PolicyRow[]> {
     const { result } = await query(['automations', 'list', '--json'], 2500)
-    check(Array.isArray(result?.automations), '自动化不可用')
-    return (result.automations as { id: string; prompt?: string }[]).map((r) => ({
-      id: r?.id,
-      prompt: r?.prompt
-    }))
-  }, [])
+    check(Array.isArray(result?.automations) && !result.stale && !result.truncated &&
+      !result.nextCursor && !result.hasMore && result.automations.every((r: PolicyRow) =>
+        field(r?.id) && (!r.botId || !r.bot?.botId || r.botId === r.bot.botId)), '自动化不可用')
+    return result.automations
+  }
+  let recent: { id: string; read: ReturnType<typeof cached<BootstrapAutomation>> } | undefined
+  let policies = cached(listPolicies, [])
+  function invalidatePolicies() {
+    recent = undefined
+    policies = cached(listPolicies, [])
+  }
   const repos = cached(async (): Promise<BotBootstrap['repoCandidates']> => {
     const { result } = await query(['repo', 'list', '--json'], 2500)
     check(Array.isArray(result?.repos), '仓库目录不可用')
@@ -193,6 +263,7 @@ export function createBootstrapBridge(query = queryLocalCli, environment?: strin
     const rows = result?.hooks ?? result?.webhooks
     check(
       Array.isArray(rows) &&
+        !result.stale &&
         !result.truncated &&
         !result.nextCursor &&
         !result.hasMore &&
@@ -202,6 +273,7 @@ export function createBootstrapBridge(query = queryLocalCli, environment?: strin
             row &&
             typeof row === 'object' &&
             (!row.botId || row.botId === botId) &&
+            (!row.bot?.botId || row.bot.botId === botId) &&
             (field(row.automationName) || row.filters)
         ),
       '无法核验 Webhook 列表'
@@ -219,7 +291,6 @@ export function createBootstrapBridge(query = queryLocalCli, environment?: strin
       state: field(hook.state) ? hook.state : null
     }
   }
-  let recent: { id: string; read: ReturnType<typeof cached<BootstrapAutomation>> } | undefined
   async function inspectBotBootstrap(
     botId: string,
     local: boolean,
@@ -246,6 +317,7 @@ export function createBootstrapBridge(query = queryLocalCli, environment?: strin
     }
     if (!local && !environment) return { ...status, reason: msg(locale, 'hostUnavailable') }
     let prompt = ''
+    let intake: FactoryConfig['githubIntake']
     try {
       const { target, skillStatus } = environment
         ? { target: remoteTarget(botId, home), skillStatus: 'missing' as const }
@@ -259,6 +331,7 @@ export function createBootstrapBridge(query = queryLocalCli, environment?: strin
       if (environment) {
         status.environment = environment
         prompt = remotePolicy(config)
+        intake = config.githubIntake
       }
       status.isLocal = !environment
       status.revision = revision
@@ -279,15 +352,23 @@ export function createBootstrapBridge(query = queryLocalCli, environment?: strin
     status.repoCandidates = candidates.value
     status.reposStale = candidates.stale
     if (environment) {
-      const id = status.automation.automationId
-      const record = rules?.value.find((row) => row?.id === id)
-      if (
-        id &&
-        !rules?.stale &&
-        (record?.prompt === prompt ||
-          (!record?.prompt && synchronized?.id === id && synchronized.prompt === prompt))
-      )
-        status.skillStatus = 'current'
+      if (automation.stale || !rules || rules.stale) return status
+      try {
+        const { wake, github } = policyInventory(botId, automation.value, rules.value)
+        if (wake) {
+          status.automation = {
+            ...automation.value, exists: true, automationId: wake.id,
+            state: wake.enabled === false ? 'disabled' : automation.value.state
+          }
+          const githubCurrent = intake?.enabled
+            ? github?.enabled && github.id === intake.automationId &&
+              github.prompt === remoteGithubPrompt(prompt, intake)
+            : !github?.enabled
+          if (wake.enabled !== false && wake.prompt === prompt && githubCurrent) status.skillStatus = 'current'
+        }
+      } catch {
+        status.automation = { ...noHook, state: 'unavailable' }
+      }
       return status
     }
     if (repoPath === undefined) return status
@@ -299,28 +380,88 @@ export function createBootstrapBridge(query = queryLocalCli, environment?: strin
     return { ...status, ...(await inspectGitBaseline(resolve(repo.path))) }
   }
 
+  async function inventory(botId: string) {
+    const [hook, rows] = await Promise.all([lookup(botId), listPolicies()])
+    return policyInventory(botId, hook, rows)
+  }
+
+  // Only explicit bootstrap may create the wake rule. Neither path changes existing triggers.
+  async function syncPolicies(botId: string, config: FactoryConfig, bootstrap: boolean) {
+    const bot = config.attachedBot
+    check(environment && bot?.environment === environment && bot.botId === botId &&
+      bot.mode === 'workflow' && safeBotId(botId), '请先接入远端工作流')
+    let stage: SyncStage = 'syncList'
+    let failure: 'policyCheck' | 'policyGithubMismatch' | 'policyWake' | 'policyGithub' | 'syncModel' = 'policyCheck'
+    try {
+      const { wake, github } = await inventory(botId)
+      const intake = config.githubIntake
+      if (github?.enabled || intake?.enabled) {
+        stage = 'syncBinding'
+        failure = 'policyGithubMismatch'
+        check(github?.enabled && intake?.enabled && intake.automationId === github.id, 'GitHub')
+      }
+      if (!bootstrap && !wake && !github?.enabled) return
+      stage = 'syncModel'
+      failure = 'syncModel'
+      const prompt = remotePolicy(config)
+      const githubPrompt = intake?.enabled ? remoteGithubPrompt(prompt, intake) : null
+      async function write(existing: PolicyRow | undefined, text: string, isGithub = false) {
+        if (!existing) {
+          stage = 'syncList'
+          await query(['automations', 'trigger-options', '--bot', botId, '--json'], 2500)
+        }
+        stage = existing ? (isGithub ? 'syncGithub' : 'syncEdit') : 'syncCreate'
+        failure = isGithub ? 'policyGithub' : 'policyWake'
+        const args = existing
+          ? ['edit', existing.id]
+          : ['create', '--bot', botId, '--name', wakeName, '--runs-in', 'chat', '--on', remoteWakeRule]
+        const { result } = await query(['automations', ...args, '--prompt', text, '--json'], 5000)
+        stage = 'syncVerify'
+        const receipt = result?.automation ?? result
+        const id = receipt?.id ?? result?.id ?? existing?.id
+        check(safeBotId(id) && (!existing || id === existing.id) &&
+          (!receipt?.bot?.botId || receipt.bot.botId === botId) &&
+          (!receipt?.botId || receipt.botId === botId), '未确认远端规则 ID')
+        if (!bootstrap) {
+          const saved = receipt?.prompt ?? (await listPolicies()).find(r =>
+            r.id === id && (r.bot?.botId ?? r.botId) === botId)?.prompt
+          check(saved === text, '未确认远端策略')
+        }
+        return id
+      }
+      const wakeId = wake || bootstrap ? await write(wake, prompt) : null
+      if (github && githubPrompt) await write(github, githubPrompt, true)
+      if (bootstrap) {
+        stage = 'syncVerify'
+        const saved = await inventory(botId)
+        check(saved.wake && saved.wake.id === wakeId && saved.wake.enabled !== false &&
+          saved.wake.prompt === prompt && (githubPrompt
+            ? saved.github?.enabled && saved.github.id === github?.id && saved.github.prompt === githubPrompt
+            : !saved.github?.enabled), '未确认远端策略')
+        return wake ? 'updated' : 'created'
+      }
+    } catch (error) {
+      if (bootstrap) throw new PolicySyncError(stage, error)
+      throw new Error(msg('zh', failure))
+    } finally {
+      invalidatePolicies()
+    }
+  }
+
+  async function syncExistingPolicies(botId: string, config: FactoryConfig) {
+    await syncPolicies(botId, config, false)
+  }
+
   async function ensureWakeAutomation(botId: string, config?: FactoryConfig) {
     check(safeBotId(botId), 'Bot ID 无效')
+    if (environment) {
+      check(config, '缺少远端策略')
+      return syncPolicies(botId, config, true)
+    }
     recent = undefined
     const existing = await lookup(botId).catch(() => {
       throw new Error('无法核验 Webhook 列表，已停止创建以免重复。请刷新后重试')
     })
-    if (environment) {
-      check(config, '缺少远端策略')
-      const prompt = remotePolicy(config)
-      check(!existing.exists || safeBotId(existing.automationId), '无法核验已有远端规则 ID，已停止同步')
-      await query(['automations', 'trigger-options', '--bot', botId, '--json'], 2500)
-      const rule =
-        'webhook.call where=body.source=relaypod pick=body.source,body.intent,body.orderId,body.title,body.difficulty,body.action,body.itemNumber,body.highRisk,body.note'
-      const args = existing.exists
-        ? ['edit', existing.automationId!]
-        : ['create', '--bot', botId, '--name', wakeName, '--runs-in', 'chat', '--on', rule]
-      const { result } = await query(['automations', ...args, '--prompt', prompt, '--json'], 5000)
-      const id = result?.automation?.id ?? existing.automationId
-      check(safeBotId(id) && (!existing.exists || id === existing.automationId), '未确认远端规则 ID')
-      synchronized = { id, prompt }
-      return existing.exists ? 'updated' : 'created'
-    }
     if (existing.exists) return 'reused'
     projectFile(bundledCli)
     await query(['automations', 'trigger-options', '--bot', botId, '--json']).catch(() => {
@@ -337,7 +478,7 @@ export function createBootstrapBridge(query = queryLocalCli, environment?: strin
         '--runs-in',
         'chat',
         '--on',
-        'webhook.call where=body.source=relaypod pick=body.source,body.intent,body.orderId',
+        wakeRule,
         '--prompt',
         '收到 Relaypod 侧边栏唤醒事件。如本会话尚未读取过 skills/relaypod-scheduler/SKILL.md 请先读取；随后运行 ' +
           cliCommand() +
@@ -346,7 +487,7 @@ export function createBootstrapBridge(query = queryLocalCli, environment?: strin
           ' mise --json 检查待办与在途工单，按当前调度模式与护栏推进任务并向业主同步进展。',
         '--json'
       ])
-      check(field(result?.automation?.id), '未确认自动化 ID')
+      check(field(result?.automation?.id ?? result?.id), '未确认自动化 ID')
       return 'created'
     } catch {
       throw new Error('未能确认创建「Relaypod 调度唤醒」，请在 Orca 核对后重试')
@@ -354,5 +495,5 @@ export function createBootstrapBridge(query = queryLocalCli, environment?: strin
       recent = undefined
     }
   }
-  return { inspectBotBootstrap, ensureWakeAutomation }
+  return { inspectBotBootstrap, ensureWakeAutomation, syncExistingPolicies, invalidatePolicies }
 }

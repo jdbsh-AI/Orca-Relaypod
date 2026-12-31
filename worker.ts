@@ -25,6 +25,7 @@ import {
   cached,
   loadModels,
   loadBots,
+  listGhRepos,
   loadBotGithubStatus,
   syncGithubAutomation,
   loadBotRuntime,
@@ -35,6 +36,7 @@ import {
 import { remoteHosts } from './src/remote-host.ts'
 import { projectLedger, remoteText } from './src/remote-ledger.ts'
 import {
+  PolicySyncError,
   remotePolicy,
   remoteTarget,
   bootstrapTarget,
@@ -85,6 +87,7 @@ const services = {
   queryCli: queryLocalCli,
   loadModels,
   loadBots,
+  listGhRepos,
   loadBotGithubStatus,
   syncGithubAutomation,
   loadBotRuntime,
@@ -93,6 +96,14 @@ const services = {
   switchTerminal,
   revealBoard,
   trigger
+}
+const demoGithubStatus: GithubStatus = {
+  connected: true, stale: false, managedAutomation: null, accounts: ['demo'],
+  repoCandidates: ['demo/board', 'demo/tools'],
+  repoEntries: [
+    { nameWithOwner: 'demo/board', owner: 'demo', source: 'orca-repo' },
+    { nameWithOwner: 'demo/tools', owner: 'demo', source: 'gh', isPrivate: true }
+  ]
 }
 class LocalizedError extends Error {}
 type Input = Record<string, JsonValue>
@@ -324,6 +335,13 @@ function findSpace(spaces: Space[], id: string, byName = false, tree?: Worktree)
   return matches.length === 1 ? matches[0] : undefined
 }
 
+function findRemoteSpace(spaces: Space[], ref: string) {
+  const exact = spaces.find(w => w.id === ref)
+  if (exact) return exact
+  const named = spaces.filter(w => w.name === ref)
+  return named.length === 1 ? named[0] : undefined
+}
+
 export function roleThreads(
   state: FactoryState,
   { orders, workspaces }: ReturnType<typeof associate>,
@@ -416,14 +434,13 @@ export function roleThreads(
   }
   for (const worker of runtime?.workers ?? []) {
     if (!liveWorkerStates.includes(worker.state)) continue
-    const { title, agent, id, dispatchId, terminalId } = worker
+    const { title, agent, id, dispatchId } = worker
+    const terminalId = !bot?.environment || validHandle(worker.terminalId) ? worker.terminalId : null
     const order = dispatchId ? dispatched.get(dispatchId) : undefined
     const workspace = worker.worktreeId ?? worker.workspace
-    const space =
-      workspace &&
-      (bot?.environment
-        ? workspaces.find((w) => w.id === workspace || w.name === workspace)
-        : findSpace(workspaces, workspace, true))
+    const space = workspace && (bot?.environment
+      ? findRemoteSpace(workspaces, workspace)
+      : findSpace(workspaces, workspace, true))
     const existing =
       (dispatchId && dispatches.get(dispatchId)) ||
       (terminalId && terminals.get(terminalId)) ||
@@ -468,9 +485,12 @@ export function roleThreads(
     thread.agent = agent ?? thread.agent
     thread.model = worker.model ?? thread.model
     thread.effort = worker.effort ?? thread.effort
-    thread.workspaceId ??= space
-      ? space.id
-      : (worker.worktreeId ?? (bot?.environment ? workspace : localTreePath(workspace)) ?? null)
+    if (bot?.environment) {
+      // A marker or bot work list can contain just a display name.
+      thread.workspaceId = worker.worktreeId ?? (space && space.id) ?? thread.workspaceId ?? workspace
+    } else {
+      thread.workspaceId ??= space ? space.id : (worker.worktreeId ?? localTreePath(workspace) ?? null)
+    }
     thread.branch ??= space ? space.branch : (worker.branch ?? null)
     if (validTerminal(terminalId)) {
       thread.terminalId = terminalId
@@ -541,7 +561,7 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
     const { value, stale } = await rawBots(refresh)
     return { value: value.map(withLocation), stale }
   }
-  const remote = remoteHosts(deps.queryCli)
+  const remote = remoteHosts(deps.queryCli, deps.listGhRepos)
   type Directory = Awaited<ReturnType<typeof bots>>
   let homeLookup: { name: string; id: string; read: ReturnType<typeof cached<string | null>> } | undefined
   function directoryBot(id: string, directory: Directory) {
@@ -708,28 +728,6 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
   }
   const { inspectBotBootstrap, ensureWakeAutomation } = createBootstrapBridge(deps.queryCli)
   let bootstrapping = false
-  async function syncPolicy(host: ReturnType<typeof remote>, state: FactoryState) {
-    const { attachedBot: bot, githubIntake: intake } = state.config
-    check(!demo && bot?.environment && bot.mode === 'workflow', '请先接入远端工作流')
-    const action = await host.ensureWakeAutomation(bot.botId, state.config)
-    if (intake?.enabled) {
-      const status = await host.loadBotGithubStatus(bot.botId, bot.name, intake.automationId, 'save')
-      const managed = status.managedAutomation
-      check(
-        managed && managed.id === intake.automationId && managed.enabled,
-        '唤醒规则已更新，请核对 GitHub 自动化'
-      )
-      await host.syncGithubAutomation({
-        botId: bot.botId,
-        botName: bot.name,
-        skillPath: '',
-        remotePrompt: remotePolicy(state.config),
-        managedAutomation: managed,
-        intake
-      })
-    }
-    return action
-  }
   async function bootstrapStatus(
     botId: string,
     directory: Directory,
@@ -776,7 +774,7 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
     const attached = state.config.attachedBot
     const env = attached?.environment
     const host =
-      env && attached && directoryBot(attached.botId, directory)?.environment === env
+      !demo && env && attached && directoryBot(attached.botId, directory)?.environment === env
         ? verifiedRemote(attached, directory)
         : null
     const bot = !demo && attached && localBot(attached, directory)
@@ -805,27 +803,18 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
         : null,
       activeHook,
       !demo && attached && !env ? botWork(attached, directory) : null,
-      host && attached
-        ? host
-            .loadBotGithubStatus(
-              attached.botId,
-              attached.name,
-              state.config.githubIntake?.automationId,
-              input.refreshGithub === true ? 'refresh' : 'snapshot'
-            )
-            .catch(() => unavailable)
-        : bot
-          ? deps
+      demo || input.demoMode === true
+        ? demoGithubStatus
+        : attached && (host || bot)
+          ? (host ?? deps)
               .loadBotGithubStatus(
-                bot.id,
-                bot.name,
+                attached.botId,
+                bot ? bot.name : attached.name,
                 state.config.githubIntake?.automationId,
                 input.refreshGithub === true ? 'refresh' : 'snapshot'
               )
               .catch(() => unavailable)
-          : !demo && attached
-            ? unavailable
-            : null,
+          : attached ? unavailable : null,
       host?.read(input.refreshGithub === true)
     ])
     if (source !== file || activeDemo !== demo || focus !== focusRevision) return snapshot(input)
@@ -1325,8 +1314,9 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
       check(focus === focusRevision && file === target, '工作区已切换，工单库已保存，请返回目标 Bot 继续同步')
       const skillAction = host ? 'embedded' : installScheduler(botId, home)
       const automationAction = host
-        ? await syncPolicy(host, saved).catch(() => {
-            throw new Error('已绑定远端 Bot，但策略同步失败。请核对唤醒规则并重新同步')
+        ? await host.ensureWakeAutomation(botId, saved.config).catch(error => {
+            throw new LocalizedError(error instanceof PolicySyncError
+              ? error.localized(locale) : msg(locale, 'partial'))
           })
         : await ensureWakeAutomation(botId).catch((error: Error) => {
             throw new Error('已绑定工单库并同步 Skill。' + error.message)
@@ -1485,9 +1475,7 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
       check(target === file && !bootstrapping, '正在切换或接入 Bot，请稍后重试')
       await updateStateAsync(target, Number(input.revision), async (s) => {
         const next = update(s)
-        await syncPolicy(host, next).catch(() => {
-          throw new Error('未能确认全部远端策略，本机配置未保存。请刷新核对唤醒和 GitHub 规则后重试')
-        })
+        await host.syncExistingPolicies(bot.botId, next.config)
         return next
       })
     } else mutate(input, update)
@@ -1564,6 +1552,53 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
     await publish()
     return { ok: true, revision: saved.revision }
   })
+  async function focusRemote(
+    attached: AttachedBot,
+    input: Input,
+    target: { dispatchId?: string | null; terminalId?: string | null; workspaceId?: string }
+  ) {
+    const environment = attached.environment
+    check(validEnvironment(environment) && input.environment === environment, '远端主机不匹配，请刷新')
+    const source = file
+    const focus = focusRevision
+    function stillCurrent() {
+      check(!demo && source === file && focus === focusRevision, '看板已切换，请刷新后重试')
+    }
+    const host = verifiedRemote(attached, await bots())
+    stillCurrent()
+    let { dispatchId, terminalId } = target
+    if (target.workspaceId) {
+      // Use the same dispatch/Worktree association as Map, without probing every Worker.
+      const { ledger, runtime, spaces } = await host.read(false)
+      stillCurrent()
+      const state = projectLedger(current(), ledger.value, environment, locale)
+      const threads = roleThreads(state, associate(state, spaces, locale), [], runtime, null, undefined, false)
+      const matches = Object.values(threads).flat().filter(t =>
+        t.kind === 'worker' && t.workspaceId === target.workspaceId)
+      if (runtime.stale || matches.length !== 1) throw new LocalizedError(msg(locale, 'remoteSpace'))
+      dispatchId = matches[0].dispatchId
+      terminalId = matches[0].terminalId
+    } else if (terminalId) {
+      // Only trust a panel-supplied handle when the paired Bot lists it for this dispatch.
+      const listed = await host.workers()
+      if (listed.stale || !listed.value.some(w =>
+        w.terminalId === terminalId && (!dispatchId || w.dispatchId === dispatchId))) terminalId = null
+    }
+    async function attempt(handle: string) {
+      stillCurrent()
+      const result = await host.switchTerminal(handle).catch(() => null)
+      return result?.navigated === true
+    }
+    if (terminalId && await attempt(terminalId)) return { switched: 'thread' }
+    if (dispatchId) {
+      stillCurrent()
+      const worker = await host.worker(dispatchId)
+      for (const handle of worker?.handles ?? []) {
+        if (handle !== terminalId && await attempt(handle)) return { switched: 'thread' }
+      }
+    }
+    throw new LocalizedError(msg(locale, 'remoteFocus'))
+  }
   handle('worker.focus', async (input) => {
     const { terminalId, dispatchId, botChatId, workspaceId } = input
     check(!demo, '演示数据不支持跳转真实线程')
@@ -1584,17 +1619,9 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
     }
     const attached = current().config.attachedBot
     if (attached?.environment) {
-      const host = verifiedRemote(attached, await bots())
-      const worker = dispatchId ? await host.worker(dispatchId) : null
-      const { spaces } = await host.read(false)
-      stillCurrent()
-      const space = spaces.find((s) => s.id === (worker?.worktreeId ?? workspaceId) || s.id === workspaceId)
-      throw new LocalizedError(
-        msg(locale, 'remoteSpace', {
-          host: attached.environment,
-          name: space?.name ?? workspaceId ?? worker?.worktreeId ?? attached.name
-        })
-      )
+      check(terminalId == null || validHandle(terminalId), '线程跳转参数无效')
+      if (botChatId || (!dispatchId && !terminalId)) throw new LocalizedError(msg(locale, 'remoteFocus'))
+      return focusRemote(attached, input, { dispatchId, terminalId })
     }
     // Never pass a panel-supplied handle directly to the CLI.
     let verifiedChat: string | null = null
@@ -1627,8 +1654,7 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
     }
     const worker = dispatchId ? await deps.inspectWorkerHandle(dispatchId).catch(() => null) : null
     fallback ??= worker?.worktreeId ?? null
-    const sessionId = verifiedChat ?? worker?.sessionId
-    const handles = new Set([sessionId && 'orca_session_id:' + sessionId, worker?.agentTerminalHandle])
+    const handles = verifiedChat ? ['orca_session_id:' + verifiedChat] : worker?.handles ?? []
     for (const handle of handles) {
       if (!validHandle(handle)) continue
       stillCurrent()
@@ -1657,9 +1683,10 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
     throw new Error('无法切换到此线程或工作区，请刷新看板后重试')
   })
   handle('order.openWorkspace', async (input) => {
-    check(!demo && field(input.workspaceId, 4096), '请指定真实工作区')
+    check(!demo && field(input.workspaceId, 4096) && !/[\x00-\x1f]/.test(input.workspaceId) &&
+      Object.keys(input).every(k => ['workspaceId', 'environment'].includes(k)), '请指定真实工作区')
     const bot = current().config.attachedBot
-    if (bot?.environment) throw new LocalizedError(msg(locale, 'remoteSpace', { host: bot.environment, name: input.workspaceId }))
+    if (bot?.environment) return focusRemote(bot, input, { workspaceId: input.workspaceId })
     const source = file
     const result = await orca.host.call('workspace.list')
     check(source === file, '看板已切换')

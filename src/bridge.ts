@@ -28,7 +28,24 @@ export function locateCli(command = process.env.ORCA_CLI_COMMAND, execPath = pro
 const execute = promisify(execFile)
 const queries = { models: ['agent', 'models', '--json'], bots: ['bot', 'list', '--json'] }
 
-export class AutomationMissing extends Error {}
+export class AutomationMissing extends Error {
+  readonly code = 'not_found'
+}
+
+const safeCodes = new Set([
+  'invalid_argument', 'not_found', 'selector_not_found', 'permission_denied', 'unauthorized',
+  'unavailable', 'timeout', 'conflict', 'failed_precondition', 'internal_error'
+])
+
+export function safeCliCode(error: unknown) {
+  const code = (error as { code?: unknown })?.code
+  return typeof code === 'string' && safeCodes.has(code) ? code : undefined
+}
+
+function cliFailure(data: unknown) {
+  const code = safeCliCode((data as { error?: unknown })?.error)
+  return Object.assign(new Error('Orca CLI 不可用'), { code })
+}
 
 export async function queryLocalCli(args: string[], timeout = 4500) {
   const { stdout, failed } = await execute(locateCli(), args, {
@@ -39,12 +56,17 @@ export async function queryLocalCli(args: string[], timeout = 4500) {
   }).then(
     ({ stdout }) => ({ stdout, failed: false }),
     (err) => {
-      // Orca also emits its JSON error envelope on stdout with exit code 1.
-      if (err.code === 1 && err.stdout) return { stdout: String(err.stdout), failed: true }
+      // Orca emits its JSON error envelope on stdout even on a nonzero exit.
+      if (typeof err.code === 'number' && err.stdout) return { stdout: String(err.stdout), failed: true }
       throw new Error('Orca CLI 不可用')
     }
   )
-  const data = JSON.parse(stdout)
+  let data
+  try {
+    data = JSON.parse(stdout)
+  } catch {
+    throw new Error('Orca CLI 不可用')
+  }
   if (
     args[0] === 'automations' &&
     args[1] === 'edit' &&
@@ -52,7 +74,7 @@ export async function queryLocalCli(args: string[], timeout = 4500) {
     data.error?.message === 'Automation not found.'
   )
     throw new AutomationMissing()
-  check(!failed && data?.ok === true, 'Orca CLI 不可用')
+  if (failed || data?.ok !== true) throw cliFailure(data)
   return data
 }
 
@@ -63,7 +85,7 @@ export function readCli(name: keyof typeof queries) {
 export const validDispatch = (id: unknown): id is string => field(id) && /^ctx_[a-zA-Z0-9_-]+$/.test(id)
 export const validSession = (id: unknown): id is string => field(id) && /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(id)
 export const validHandle = (handle: unknown): handle is string =>
-  field(handle, 280) && /^(?:term_|orca_session_id:)[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(handle)
+  field(handle, 280) && /^(?:term_|structworker_|orca_session_id:)[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(handle)
 
 export async function inspectWorkerHandle(dispatchId: string, query = queryLocalCli) {
   check(validDispatch(dispatchId), '派单 ID 无效')
@@ -72,33 +94,47 @@ export async function inspectWorkerHandle(dispatchId: string, query = queryLocal
     'worker-show',
     '--dispatch',
     dispatchId,
-    '--json',
-    '--full'
+    '--full',
+    '--json'
   ])
-  const worker = result?.worker
-  check(worker?.dispatchId === dispatchId, 'Worker 派单不匹配')
-  const terminals: BotRow[] = Array.isArray(worker.effects)
-    ? worker.effects.filter((effect: BotRow) => effect?.kind === 'terminal')
+  const { worker, dispatch, terminalResource } = result ?? {}
+  const ids = [worker?.dispatchId, dispatch?.id, dispatch?.dispatchId].filter(id => id != null)
+  check(ids.length > 0 && ids.every(id => id === dispatchId), 'Worker 派单不匹配')
+  const terminals: BotRow[] = Array.isArray(worker?.effects)
+    ? worker.effects.filter((effect: BotRow) =>
+        effect?.kind === 'terminal' && (effect.role == null || effect.role === 'agent'))
     : []
-  const terminal = terminals.find((effect) => validSession(effect.sessionId))
-  const incarnation = result.dispatch?.processIncarnation
-  const fallback =
-    typeof incarnation === 'string' ? /^structured:([a-zA-Z0-9_-]+)$/.exec(incarnation)?.[1] : null
-  const sessionId = terminal?.sessionId ?? fallback
-  const surface = terminal?.surface ?? terminals.find((effect) => field(effect.surface))?.surface
+  const terminal = terminals.find(effect => validSession(effect.sessionId))
+  const surface = terminal?.surface ?? terminals.find(effect => field(effect.surface))?.surface
+  const structured = (value: unknown) =>
+    field(value, 280) ? /^structured:([a-zA-Z0-9_-]+)$/.exec(value)?.[1] : null
+  const pane = dispatch?.assigneePaneKey
+  const sessions = [
+    terminal?.sessionId,
+    structured(dispatch?.processIncarnation),
+    field(pane, 512) ? /^structured-agent-session-([a-zA-Z0-9_-]+):[a-zA-Z0-9_-]+$/.exec(pane)?.[1] : null,
+    structured(terminalResource?.endpointIncarnation)
+  ]
+  const candidates = [
+    ...sessions.filter(validSession).map(id => 'orca_session_id:' + id),
+    worker?.agentTerminalHandle,
+    dispatch?.assigneeHandle,
+    terminalResource?.terminalHandle,
+    terminals.find(effect => validHandle(effect.id))?.id
+  ]
   return {
-    sessionId: validSession(sessionId) ? sessionId : null,
+    handles: [...new Set<string>(candidates.filter(validHandle))],
     surface: field(surface) ? surface : null,
     released: result.projection?.resource?.releaseState === 'released',
-    agentTerminalHandle: validHandle(worker.agentTerminalHandle) ? worker.agentTerminalHandle : null,
-    worktreeId: field(worker.worktreeId, 4096) ? worker.worktreeId : null
+    worktreeId: field(worker?.worktreeId, 4096) ? worker.worktreeId : null
   }
 }
 
 export async function switchTerminal(handle: string, query = queryLocalCli) {
   check(validHandle(handle), '线程句柄无效')
-  const { result } = await query(['terminal', 'switch', '--terminal', handle, '--json'])
-  return { navigated: result?.navigated === true }
+  const { ok, result } = await query(['terminal', 'switch', '--terminal', handle, '--json'])
+  const navigated = result?.focus?.navigated ?? result?.navigated
+  return { navigated: ok === true && (navigated === undefined || navigated === true) }
 }
 
 function checkBotName(name: string) {
@@ -113,14 +149,14 @@ export async function loadBotHomeSession(name: string, query = queryLocalCli): P
   return homes.length === 1 && validSession(homes[0].id) ? homes[0].id : null
 }
 
-export function cached<T>(load: () => Promise<T>, empty: T, ttl = 60_000) {
+export function cached<T>(load: (force: boolean) => Promise<T>, empty: T, ttl = 60_000) {
   let value = empty,
     expires = 0,
     stale = true
   let pending: Promise<void> | undefined
   return async (force = false) => {
     if (force || expires <= Date.now()) {
-      pending ??= load()
+      pending ??= load(force)
         .then((result) => {
           value = result
           stale = false
@@ -209,7 +245,7 @@ export function pairedQuery(
           timer = setTimeout(() => reject(new Error('远端主机响应超时')), timeout)
         })
       ])
-      check(result && result.ok !== false, '远端主机请求失败')
+      if (!result || result.ok === false) throw cliFailure(result)
       return result
     } finally {
       clearTimeout(timer)
@@ -298,7 +334,9 @@ export function parseWorker(row: BotRow) {
     ...(field(row.model) && { model: row.model }),
     ...(field(row.effort) && { effort: row.effort }),
     ...(field(row.branch) && { branch: row.branch }),
-    ...(field(row.terminalId) && { terminalId: row.terminalId }),
+    ...(field(row.terminalId)
+      ? { terminalId: row.terminalId }
+      : validHandle(row.agentTerminalHandle) && { terminalId: row.agentTerminalHandle }),
     ...(field(row.worktreeId, 4096) && { worktreeId: row.worktreeId })
   }
 }
@@ -368,7 +406,15 @@ export type BotRuntime = Awaited<ReturnType<typeof loadBotRuntime>>
 
 const managedPrefix = 'Relaypod · GitHub 自动调度'
 type ManagedAutomation = { id: string; name: string; enabled: boolean }
+type GithubRepo = {
+  nameWithOwner: string
+  owner: string
+  source: 'managed' | 'orca-repo' | 'gh'
+  isPrivate?: boolean
+}
 export type GithubStatus = {
+  accounts?: string[]
+  repoEntries?: GithubRepo[]
   connected: boolean
   repoCandidates: string[]
   managedAutomation: ManagedAutomation | null
@@ -422,13 +468,14 @@ async function localOrigin(row: BotRow) {
   }
 }
 
-function findManaged(rows: BotRow[], botId: string, knownId?: string | null) {
+export function findManaged(rows: BotRow[], botId: string, knownId?: string | null) {
   check(Array.isArray(rows), '自动化目录不可用')
   const matches: ManagedAutomation[] = []
   for (const row of rows) {
     const owner = (row?.bot as BotRow | undefined)?.botId ?? row?.botId
     if (owner !== botId || typeof row.name !== 'string' || !row.name.startsWith(managedPrefix)) continue
-    check(safeBotId(row.id) && typeof row.enabled === 'boolean', '托管自动化记录无效')
+    check(safeBotId(row.id) && typeof row.enabled === 'boolean' &&
+      (!row.botId || row.botId === botId), '托管自动化记录无效')
     matches.push({ id: row.id, name: row.name, enabled: row.enabled })
   }
   const known = matches.find((row) => row.id === knownId)
@@ -436,25 +483,132 @@ function findManaged(rows: BotRow[], botId: string, knownId?: string | null) {
   return known ?? matches[0] ?? null
 }
 
-function remoteOrigin(row: BotRow) {
-  for (const candidate of [
-    row?.githubRepo,
-    row?.originUrl,
-    row?.remoteUrl,
-    row?.origin,
-    row?.github,
-    row?.name,
-    row?.displayName
-  ]) {
-    if (validGithubRepo(candidate)) return candidate
+const validOwner = (owner: unknown): owner is string =>
+  typeof owner === 'string' && /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(owner)
+const validCandidate = (repo: unknown): repo is string =>
+  validGithubRepo(repo) && validOwner(repo.split('/')[0])
+
+function registeredOrigin(row: BotRow) {
+  const identity = row.gitRemoteIdentity as BotRow | undefined
+  const key = identity?.canonicalKey
+  if (typeof key === 'string' && /^github\.com\//i.test(key)) {
+    const repo = key.slice('github.com/'.length)
+    if (validCandidate(repo)) return repo
+  }
+  for (const candidate of [identity?.remoteUrl, row.githubRepo, row.originUrl, row.remoteUrl, row.origin, row.github]) {
+    if (validCandidate(candidate)) return candidate
     if (typeof candidate === 'string') {
       const repo = githubRepoFromRemote(candidate)
-      if (repo) return repo
+      if (validCandidate(repo)) return repo
     }
   }
 }
-export function createGithubBridge(query = queryLocalCli, remote?: { id: string; githubLinked?: boolean }) {
-  async function probe(id: string, name: string, knownId?: string | null, saving = false) {
+
+function managedRepos(row?: BotRow): string[] {
+  const events = row?.on ?? (row?.bot as BotRow | undefined)?.on
+  if (!Array.isArray(events)) return []
+  return events.flatMap(event => {
+    if (event?.source !== 'github') return []
+    const names = event.names && typeof event.names === 'object' ? Object.entries(event.names).flat() : []
+    return [...names, ...(Array.isArray(event.in) ? event.in : [])].filter(validCandidate)
+  })
+}
+
+export async function listGhRepos(owner?: string): Promise<BotRow[]> {
+  check(owner === undefined || validOwner(owner), 'GitHub 账号无效')
+  const { stdout } = await execute('gh', [
+    'repo', 'list', ...(owner ? [owner] : []), '--limit', '100', '--json', 'nameWithOwner,isPrivate,updatedAt'
+  ], {
+    shell: false, timeout: 6000, maxBuffer: 512 * 1024,
+    env: { ...process.env, GH_HOST: 'github.com', GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1' }
+  })
+  const rows = JSON.parse(stdout)
+  return Array.isArray(rows) ? rows.slice(0, 100) : []
+}
+
+function repoChoices(bound: string[], registered: string[], gh: BotRow[]) {
+  const entries = new Map<string, GithubRepo>()
+  function add(nameWithOwner: string, source: GithubRepo['source'], isPrivate?: unknown) {
+    const key = nameWithOwner.toLowerCase()
+    const entry = entries.get(key) ?? { nameWithOwner, owner: nameWithOwner.split('/')[0], source }
+    if (typeof isPrivate === 'boolean') entry.isPrivate = isPrivate
+    entries.set(key, entry)
+  }
+  for (const repo of bound) add(repo, 'managed')
+  for (const repo of registered.sort()) add(repo, 'orca-repo')
+  const time = (r: BotRow) => typeof r.updatedAt === 'string' ? Date.parse(r.updatedAt) || 0 : 0
+  for (const row of gh.sort((a, b) => time(b) - time(a) ||
+    String(a.nameWithOwner).localeCompare(String(b.nameWithOwner)))) {
+    if (validCandidate(row.nameWithOwner)) add(row.nameWithOwner, 'gh', row.isPrivate)
+  }
+  const repoEntries = [...entries.values()]
+  return { repoEntries, repoCandidates: repoEntries.map(r => r.nameWithOwner) }
+}
+
+export function remoteGithubPrompt(policy: string, { repo, events, fromAuthor }: GithubIntakeConfig) {
+  return policy + '\nGitHub 触发范围 ' + JSON.stringify({ repo, events, fromAuthor })
+}
+
+export function createGithubBridge(
+  query = queryLocalCli,
+  remote?: { id: string; githubLinked?: boolean; environment?: string | null },
+  listRepos = listGhRepos
+) {
+  // Each paired host owns its bridge. Keep the slower account lookup independent
+  // of the 15s automation inventory and never reuse it for a different owner set.
+  const catalogs = new Map<string, { scope: string; read: ReturnType<typeof cached<BotRow[]>> }>()
+  async function choices(id: string, name: string, rows: BotRow[], bound: string[], refresh: boolean) {
+    const owners = new Map<string, string>()
+    function remember(owner: unknown) {
+      if (validOwner(owner) && !owners.has(owner.toLowerCase())) owners.set(owner.toLowerCase(), owner)
+    }
+    if (!remote) {
+      const result = await query(['bot', 'connectors', '--json'], 2500).then(r => r.result, () => null)
+      if (result?.bot === name && (!result.botId || result.botId === id) && Array.isArray(result.workspaces))
+        for (const ws of result.workspaces) if (ws?.source === 'github') remember(ws.label)
+    }
+    const candidates = await Promise.all(
+      rows.map(row => registeredOrigin(row) ?? (remote ? null : localOrigin(row)))
+    )
+    const registered = candidates.filter(validCandidate)
+    for (const repo of registered) remember(repo.split('/')[0])
+    for (const repo of bound) remember(repo.split('/')[0])
+    rows.forEach((row, index) => {
+      const identity = row.gitRemoteIdentity as BotRow | undefined
+      // An explicit non-GitHub remote cannot establish a GitHub account.
+      if (validCandidate(candidates[index]) ||
+          !(identity?.canonicalKey || identity?.remoteUrl || row.remoteUrl || row.originUrl || row.origin))
+        remember(row.gitUsername)
+    })
+    const targets: (string | undefined)[] = [...owners.values()].slice(0, 3)
+    if (!targets.length && !remote) targets.push(undefined)
+    const key = JSON.stringify([remote?.environment, id])
+    const scope = JSON.stringify(targets)
+    let catalog = catalogs.get(key)
+    if (catalog?.scope !== scope) {
+      const read = cached(async () => {
+        const groups = await Promise.all(targets.map(async owner => {
+          try {
+            const repos = await listRepos(owner)
+            return repos.filter(r => validCandidate(r?.nameWithOwner) &&
+              (!owner || r.nameWithOwner.split('/')[0].toLowerCase() === owner.toLowerCase()))
+          } catch {
+            return [] // Optional CLI, offline, or insufficient access. Keep manual entry.
+          }
+        }))
+        return groups.flat()
+      }, [], 90000)
+      catalog = { scope, read }
+      catalogs.set(key, catalog)
+    }
+    const gh = (await catalog.read(refresh)).value
+    const merged = repoChoices(bound, registered, gh)
+    for (const repo of merged.repoEntries) remember(repo.owner)
+    return { accounts: [...owners.values()], ...merged }
+  }
+
+  async function probe(id: string, name: string, knownId?: string | null, mode = 'snapshot') {
+    const saving = mode === 'save'
     const [connection, repos, managed] = await Promise.allSettled([
       query(['automations', 'trigger-options', '--bot', remote?.id ?? name, '--json'], 2500).then(
         ({ result }) => {
@@ -465,24 +619,28 @@ export function createGithubBridge(query = queryLocalCli, remote?: { id: string;
           ) as boolean
         }
       ),
-      query(['repo', 'list', '--json'], 2500).then(async ({ result }) => {
+      saving ? [] : query(['repo', 'list', '--json'], 2500).then(({ result }) => {
         check(Array.isArray(result?.repos), '仓库目录不可用')
-        const values = remote
-          ? (result.repos as BotRow[]).map(remoteOrigin)
-          : await Promise.all((result.repos as BotRow[]).map(localOrigin))
-        return [...new Set(values.filter((v): v is string => !!v))].sort()
+        return (result.repos as BotRow[]).filter(row => row && (remote || localRecord(row)) &&
+          (!row.kind || row.kind === 'git'))
       }),
       query(['automations', 'list', '--json'], 2500).then(({ result }) => {
-        check(!result?.truncated && !result?.nextCursor && !result?.hasMore, '自动化列表不完整')
-        return findManaged(result?.automations, id, knownId)
+        check(!result?.stale && !result?.truncated && !result?.nextCursor && !result?.hasMore, '自动化列表不完整')
+        const automation = findManaged(result?.automations, id, knownId)
+        const row = automation && result.automations.find((r: BotRow) =>
+          r?.id === automation.id && ((r.bot as BotRow | undefined)?.botId ?? r.botId) === id)
+        return { automation, bound: managedRepos(row) }
       })
     ])
-    // Never interpret an unreadable list as permission to create a second automation.
     if (saving && managed.status === 'rejected') throw new Error('无法核验托管自动化，请检查 Orca 自动化列表')
+    const connected = connection.status === 'fulfilled' && connection.value
+    const info = managed.status === 'fulfilled' ? managed.value : null
+    const candidates = connected && !saving
+      ? await choices(id, name, repos.status === 'fulfilled' ? repos.value : [], info?.bound ?? [], mode === 'refresh')
+      : { accounts: [], repoEntries: [], repoCandidates: [] }
     return {
-      connected: connection.status === 'fulfilled' && connection.value,
-      repoCandidates: repos.status === 'fulfilled' ? repos.value : [],
-      managedAutomation: managed.status === 'fulfilled' ? managed.value : null,
+      connected, ...candidates,
+      managedAutomation: info?.automation ?? null,
       stale: [connection, repos, managed].some((r) => r.status === 'rejected')
     }
   }
@@ -494,13 +652,22 @@ export function createGithubBridge(query = queryLocalCli, remote?: { id: string;
     mode: 'snapshot' | 'refresh' | 'save' = 'snapshot'
   ) {
     checkGithubBot(id, remote?.id ?? name)
-    if (mode === 'save') return probe(id, name, knownId, true)
+    check(!remote || remote.id === id, 'Bot 编号无效')
+    if (mode === 'save') return probe(id, name, knownId, mode)
     const key = JSON.stringify([id, name, knownId])
     if (current?.key !== key) {
       const empty = { connected: false, repoCandidates: [], managedAutomation: null, stale: true }
-      current = { key, read: cached<GithubStatus>(() => probe(id, name, knownId), empty, 15000) }
+      current = {
+        key,
+        read: cached<GithubStatus>(
+          force => probe(id, name, knownId, force ? 'refresh' : 'snapshot'), empty, 15000
+        )
+      }
     }
-    return (await current.read(mode === 'refresh')).value
+    const result = await current.read(mode === 'refresh')
+    return result.stale
+      ? { connected: false, accounts: [], repoEntries: [], repoCandidates: [], managedAutomation: null, stale: true }
+      : result.value
   }
 
   async function syncGithubAutomation(params: GithubSyncParams): Promise<ManagedAutomation | null> {
@@ -523,7 +690,7 @@ export function createGithubBridge(query = queryLocalCli, remote?: { id: string;
         check(field(skillPath, 4096) && /^[\p{L}\p{N}\p{M} _./:()\\-]+$/u.test(skillPath), 'Skill 路径无效')
       const name = managedPrefix + ' (' + repo + ')'
       const prompt = params.remotePrompt
-        ? params.remotePrompt + '\nGitHub 触发范围 ' + JSON.stringify({ repo, events, fromAuthor })
+        ? remoteGithubPrompt(params.remotePrompt, intake)
         : [
             '收到 GitHub 事件后，如本会话尚未读取过 ' + skillPath + '，则先读取该文件。',
             '运行 ' + cliCommand() + ' --bot ' +
@@ -558,7 +725,7 @@ export function createGithubBridge(query = queryLocalCli, remote?: { id: string;
         remote?.id ?? botName,
         ...options
       ])
-      const id = result?.automation?.id
+      const id = result?.automation?.id ?? result?.id
       check(safeBotId(id), '未收到有效的托管自动化 ID')
       return { id, name, enabled: true }
     } catch (error) {
@@ -568,7 +735,7 @@ export function createGithubBridge(query = queryLocalCli, remote?: { id: string;
       current = undefined
     }
   }
-  return { loadBotGithubStatus, syncGithubAutomation }
+  return { loadBotGithubStatus, syncGithubAutomation, invalidateGithub: () => { current = undefined } }
 }
 
 export const { loadBotGithubStatus, syncGithubAutomation } = createGithubBridge()

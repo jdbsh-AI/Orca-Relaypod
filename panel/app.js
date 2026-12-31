@@ -177,6 +177,7 @@ let refreshId = 0,
   githubDraft,
   draftGuard
 const remoteBoard = () => state.config.attachedBot?.transport === 'remote-items'
+const remoteSelector = () => remoteBoard() ? { environment: state.config.attachedBot.environment } : {}
 const observing = () => state.config.attachedBot?.mode === 'observe'
 let focusView = 'guide'
 let guidePreset = 'semi-auto'
@@ -520,11 +521,17 @@ function treeLabels(tree) {
 function treeLink(order) {
   const tree = order.worktree ?? {}
   const id = tree.workspaceId ?? order.worktreeId
-  if (!id || (state.demo && !tree.name)) return ''
+  const remote = remoteBoard()
+  const dispatch = remote && order.dispatchId
+  if ((!id && !dispatch) || (state.demo && !tree.name)) return ''
+  const disabled = state.demo || (remote
+    ? order.reused || (!dispatch && !order.worktreeStillAlive)
+    : order.worktreeStillAlive === false && !state.runtimePartial)
   const e = escapeText
-  return `<button class="tree-link" data-action="workspace" data-value="${e(id)}" title="${e(tree.path || id)}"
-    ${state.demo || remoteBoard() || (order.worktreeStillAlive === false && !state.runtimePartial) ? 'disabled' : ''}>
-    <span class="row">${icon('workspace', 13)}<span class="ellipsis grow">${e(tree.name || id)}</span>
+  const label = tree.name || id || tr('openWorker')
+  return `<button class="tree-link" data-action="workspace" data-value="${e(id)}" ${remote ? `data-id="${e(order.id)}"` : ''}
+    title="${e(remote ? label : tree.path || id)}" ${disabled ? 'disabled' : ''}>
+    <span class="row">${icon('workspace', 13)}<span class="ellipsis grow">${e(label)}</span>
     ${tree.adopted ? `<small class="green">${tr('adopted')}</small>` : ''}${icon('arrow', 12)}</span>
     ${tree.branch || tree.hostId ? `<span class="badges">${treeLabels(tree)}</span>` : ''}
   </button>`
@@ -548,7 +555,7 @@ function runtime() {
     ${workspaces
       .map(
         (w) => `<div class="space row">
-      <button class="tree-link ghost grow" data-action="workspace" data-value="${e(w.id)}" ${state.demo || remoteBoard() ? 'disabled' : ''} title="${e([w.project, w.path].filter(Boolean).join(' · '))}">
+      <button class="tree-link ghost grow" data-action="workspace" data-value="${e(w.id)}" ${state.demo ? 'disabled' : ''} title="${e(remoteBoard() ? w.name : [w.project, w.path].filter(Boolean).join(' · '))}">
         <span class="row">${icon('workspace')}<strong class="ellipsis grow">${e(w.name)}</strong><small>${Object.hasOwn(labels, w.status?.state) ? labels[w.status.state] : tr('unknown')}</small>${icon('arrow', 12)}</span>
         <span class="badges">${treeLabels(w)}</span>
       </button>
@@ -803,7 +810,8 @@ function roleFields(role) {
     ${!live ? `<small class="amber">${tr('unlisted')}</small>` : ''}`
 }
 function githubControls() {
-  if (state.demo || !state.config.attachedBot || observing())
+  const demoPreview = state.demo && !state.config.attachedBot
+  if (!demoPreview && (state.demo || !state.config.attachedBot || observing()))
     return `<small>${tr('ghRequires')}</small>`
   const status = state.githubStatus
   if (!status?.connected)
@@ -816,19 +824,34 @@ function githubControls() {
   const selected = githubDraft ?? saved
   const events = selected?.events ?? ['issue_opened', 'pr_opened']
   const checked = (value) => (value ? 'checked' : '')
+  const accounts = status.accounts?.join(', ')
+  const metadata = new Map(status.repoEntries?.map(entry => [entry.nameWithOwner, entry]))
+  const options = status.repoCandidates.map(repo => {
+    const entry = metadata.get(repo)
+    const label = [repo, entry?.isPrivate && tr('ghPrivate'), entry?.source === 'orca-repo' && tr('ghWorkspace')]
+      .filter(Boolean).join(' · ')
+    const match = repo.toLowerCase() === selected?.repo?.trim().toLowerCase()
+    return `<option value="${escapeText(repo)}"${match ? ' selected' : ''}>${escapeText(label)}</option>`
+  })
   return `<div class="row between">
       <label class="row"><input id="githubEnabled" type="checkbox" ${checked(githubDraft?.enabled ?? enabled)}><strong>${tr('ghEnable')}</strong></label>
       <small class="pill ${enabled ? 'green' : ''}">${enabled ? tr('working') : managed ? tr('off') : tr('unset')}</small>
     </div>
     <small>${tr('ghHint')}</small>
     ${status.stale ? `<small class="amber">${tr('ghStale')}</small>` : ''}
-    <label>${tr('ghRepo')}<input id="githubRepo" list="githubRepos" placeholder="owner/repo" autocomplete="off" value="${escapeText(selected?.repo)}"></label>
-    <datalist id="githubRepos">${status.repoCandidates.map((repo) => `<option value="${escapeText(repo)}"></option>`).join('')}</datalist>
+    <div class="row gh-accounts">
+      <small class="grow">${accounts ? html('ghAccounts', { accounts }) : tr('ghUnknown')}</small>
+      <button type="button" class="ghost" data-action="refreshGithub" ${state.demo ? 'disabled' : ''}>${icon('refresh', 13)}${tr('ghRefresh')}</button>
+    </div>
+    <select id="githubRepos" aria-label="${tr('ghChoose')}">
+      <option value="">${tr('ghChoose')}</option>${options.join('')}
+    </select>
+    <label>${tr('ghRepo')}<input id="githubRepo" placeholder="owner/repo" autocomplete="off" value="${escapeText(selected?.repo)}"></label>
     <div class="row between" role="group" aria-label="${tr('events')}"><small>${tr('events')}</small>
       <label class="row"><input id="githubIssue" type="checkbox" ${checked(events.includes('issue_opened'))}>${tr('issue')}</label>
       <label class="row"><input id="githubPr" type="checkbox" ${checked(events.includes('pr_opened'))}>${tr('pr')}</label></div>
     <label>${tr('author')}<input id="githubAuthor" autocomplete="off" placeholder="${tr('username')}" value="${escapeText(selected?.fromAuthor)}"></label>
-    <button data-action="saveGithub">${tr('saveGh')}</button>
+    ${state.demo ? '' : `<button data-action="saveGithub">${tr('saveGh')}</button>`}
     <small>${tr('ghScope')}</small>`
 }
 
@@ -1040,7 +1063,7 @@ function render() {
   if (draft && !dirty && draftGuard.revision !== state.revision) draft = null
   if (tab === 'config' && !draft) {
     draft = { ...structuredClone(state.config), stateFile: state.stateFile }
-    draftGuard = context()
+    draftGuard = { ...context(), ...remoteSelector() }
   }
   const active = document.activeElement
   const editing = active?.name === 'note' && tab === 'loop' && decisionNotes.has(active.dataset.id)
@@ -1103,8 +1126,23 @@ async function fetchModels(force = false) {
   if (window.scrollY !== scroll) window.scrollTo(0, scroll)
 }
 
+async function refreshRepos() {
+  const button = $('[data-action=refreshGithub]')
+  if (state.demo || button?.disabled) return
+  if (button) button.disabled = true
+  try {
+    await refresh(false, true)
+  } catch (error) {
+    toast(error.message, true)
+  } finally {
+    if (button) button.disabled = false
+  }
+}
+
 function openConfig(anchor) {
+  const entering = tab !== 'config'
   navigate('config', anchor)
+  if (entering && state.config.attachedBot && !observing()) void refreshRepos()
   if (!catalog.length || stale) void fetchModels()
 }
 
@@ -1161,6 +1199,7 @@ async function refresh(force = false, refreshGithub = false) {
   if (!switched && requestedBot !== selection) result.bootstrap = state.bootstrap
   const signature = result.liveBotWork ? JSON.stringify(result) : null
   const languageChanged = state && state.locale !== locale
+  const reposChanged = refreshGithub && JSON.stringify(state?.githubStatus) !== JSON.stringify(result.githubStatus)
   const unchanged = signature && signature === lastSnapshot && !languageChanged
   lastSnapshot = signature
   state = boardState({ ...result, locale })
@@ -1198,6 +1237,14 @@ async function refresh(force = false, refreshGithub = false) {
     if (!dirty && draftGuard?.revision !== state.revision && !$('#url')?.value) {
       draft = null
       render()
+    } else if (reposChanged && $('#github') && (!selection || selection === state.config.attachedBot?.botId)) {
+      const active = document.activeElement
+      $('#github').innerHTML = githubControls()
+      if (active?.id?.startsWith('github')) {
+        const input = $('#' + active.id)
+        input?.focus({ preventScroll: true })
+        if (active.selectionStart != null) input?.setSelectionRange(active.selectionStart, active.selectionEnd)
+      }
     }
   } else render()
   if (switched && tab === 'config' && !isolated()) void fetchModels()
@@ -1319,6 +1366,12 @@ panel.addEventListener('input', (e) => {
     return
   }
   if (field.id?.startsWith('github')) {
+    if (field.id === 'githubRepos') $('#githubRepo').value = field.value
+    if (field.id === 'githubRepo') {
+      const value = field.value.trim().toLowerCase()
+      $('#githubRepos').value = state.githubStatus.repoCandidates.find(repo => repo.toLowerCase() === value) ?? ''
+    }
+    if (state.demo) return
     githubDraft = { ...readGithubControls(), guard: githubDraft?.guard ?? context() }
     return
   }
@@ -1457,6 +1510,9 @@ document.addEventListener('click', (e) => {
       navigate('map')
       void refresh().catch(err => toast(err.message, true))
       return
+    case 'refreshGithub':
+      void refreshRepos()
+      return
     case 'tab':
       if (value === 'config') openConfig()
       else navigate(value)
@@ -1497,18 +1553,35 @@ document.addEventListener('click', (e) => {
         await refresh(true)
         toast(tr('recorded'))
         break
+      case 'workspace':
       case 'focus': {
         if (state.demo) return toast(tr('demoFocus'))
-        const thread = state.roleThreads?.[value]?.[id]
+        const remote = remoteBoard()
+        const selector = remoteSelector()
+        let thread
+        if (action === 'workspace') {
+          const order = remote && id ? state.orders.find(o => o.id === id) : null
+          if (remote && id && (!order || order.reused)) throw new Error(tr('changed'))
+          if (!order?.dispatchId) {
+            const opened = await rpc('order.openWorkspace', { ...selector, workspaceId: value })
+            if (!remote) return
+            if (opened?.switched !== 'thread') throw new Error(tr('noSwitch'))
+            return toast(tr('switched'))
+          }
+          thread = Object.values(state.roleThreads ?? {}).flat()
+            .find(t => t.dispatchId === order.dispatchId) ?? { dispatchId: order.dispatchId }
+        } else {
+          thread = state.roleThreads?.[value]?.[id]
+        }
         if (!thread) throw new Error(tr('changed'))
         const { terminalId, dispatchId, botChatId, workspaceId } = thread
         if (!terminalId && !dispatchId && !botChatId && !workspaceId)
           throw new Error(tr('noTarget'))
         const result = await rpc('worker.focus', {
-          ...(remoteBoard() && {environment:state.config.attachedBot.environment}),
-          terminalId,
-          dispatchId,
-          workspaceId,
+          ...selector,
+          terminalId: terminalId ?? null,
+          dispatchId: dispatchId ?? null,
+          workspaceId: workspaceId ?? null,
           botChatId: botChatId ?? null
         })
         if (!['thread', 'workspace'].includes(result?.switched)) throw new Error(tr('noSwitch'))
@@ -1535,7 +1608,7 @@ document.addEventListener('click', (e) => {
       case 'switch':
         if (dirty) throw new Error(tr('dirty'))
         if (state.config[key] === value) return
-        await rpc('config.save', { ...context(), config: { [key]: value } })
+        await rpc('config.save', { ...context(), ...remoteSelector(), config: { [key]: value } })
         draft = null
         await refresh(true)
         break
@@ -1670,9 +1743,6 @@ document.addEventListener('click', (e) => {
         break
       case 'copy':
         await copyGuide(state.guide[value])
-        break
-      case 'workspace':
-        await rpc('order.openWorkspace', { workspaceId: value })
         break
       case 'saveGithub': {
         const guard = githubDraft?.guard ?? context()

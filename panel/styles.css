@@ -316,6 +316,10 @@ label :is(input, select, textarea) { font-size: 12px; color: var(--ink) }
 #webhook, #github { border-top: 1px solid var(--line); padding-top: 9px }
 #github label.row { color: var(--ink); font-size: 12px; gap: 5px; cursor: pointer }
 #github input[type=checkbox] { flex: none; margin: 0 }
+#github .gh-accounts { gap: 4px; flex-wrap: wrap }
+#github .gh-accounts small { flex-basis: 110px; color: var(--ink) }
+#github .gh-accounts button { flex: none; color: var(--blue); min-height: 26px; font-size: 11px }
+#githubRepos { text-overflow: ellipsis }
 #github .pill { border-radius: 12px }
 .config .save { width: 100%; min-height: 34px }
 dialog { width: min(340px, 94vw); border-radius: 13px; color: inherit; background: var(--card); border: 1px solid var(--line); padding: 16px }

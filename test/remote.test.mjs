@@ -163,6 +163,9 @@ async function fixture(t, { earlyContext, readContext = () => null } = {}) {
       { kind: 'folder', name: bot.name, hostId: 'ssh:paired', path: '/missing', id: 'f', active: true }
     ],
     items: [decision],
+    worker: {},
+    detail: { worker: { dispatchId: 'ctx_r', worktreeId: 'id42', agentTerminalHandle: 'term_secret' } },
+    switch: () => ({ ok: true, result: { focus: { navigated: false } } }),
     rules: [],
     hooks: [],
     offline: '',
@@ -233,8 +236,10 @@ async function fixture(t, { earlyContext, readContext = () => null } = {}) {
               dispatchId: 'ctx_r',
               workspace: 'feature/42',
               state: 'working',
-              model: 'remote-x'
-            }
+              model: 'remote-x',
+              ...mock.worker
+            },
+            ...(mock.otherWorkers ?? [])
           ]
         }
       }
@@ -248,21 +253,24 @@ async function fixture(t, { earlyContext, readContext = () => null } = {}) {
       }
     if (cmd === 'orchestration' && op === 'send')
       return { ok: true, result: { message: { id: 'msg_remote', body: 'omit' } } }
-    if (cmd === 'orchestration')
-      return {
-        result: { worker: { dispatchId: 'ctx_r', worktreeId: 'id42', agentTerminalHandle: 'term_secret' } }
-      }
-    if (cmd === 'webhooks') return { result: { hooks: mock.hooks } }
-    if (op === 'list') return { result: { automations: mock.rules } }
+    if (cmd === 'orchestration' && op === 'worker-show') return { ok: true, result: mock.detail }
+    if (cmd === 'terminal' && op === 'switch') return mock.switch(field(args, '--terminal'))
+    if (cmd === 'webhooks') return { ok: true, result: { hooks: mock.hooks, ...mock.hookStatus } }
+    if (op === 'list') return { ok: true, result: { automations: mock.rules, ...mock.ruleStatus } }
     if (op === 'trigger-options') return { result: { connected: [] } }
     assert.equal(cmd, 'automations')
     if (op === 'create') {
       const name = field(args, '--name')
       const wake = name === 'Relaypod 调度唤醒'
+      if (wake && !field(args, '--on').startsWith('webhook.call where="body.source = relaypod" pick='))
+        throw Object.assign(Error('private parser output'), { code: 'invalid_argument' })
+      if (mock.failCreate) return { ok: false, error: { code: mock.failCreate, message: 'private stderr' } }
       const rule = {
         id: wake ? 'auto-wake' : 'auto-github',
         name,
-        botId,
+        bot: { botId, runsIn: 'chat', resultsTo: 'chat' },
+        on: wake ? [{ source: 'webhook', event: 'call', where: [{ path: 'body.source', op: '=', values: ['relaypod'] }] }]
+          : [{ source: 'github', names: { ref: 'org/example' } }],
         enabled: true,
         prompt: field(args, '--prompt')
       }
@@ -275,17 +283,21 @@ async function fixture(t, { earlyContext, readContext = () => null } = {}) {
           state: 'active',
           filters: { where: [{ path: 'body.source', op: '=', values: ['relaypod'] }] }
         })
-      return { result: { automation: rule } }
+      if (mock.lostPrompt) rule.prompt = 'unsaved'
+      return { result: mock.bare ? { id: rule.id } : { automation: rule } }
     }
     assert.equal(op, 'edit')
     const rule = mock.rules.find((r) => r.id === args[4])
+    if (mock.failEdit === rule.id) throw Error('private stderr')
+    if (mock.ignoreEdit === rule.id) return { ok: true, result: { automation: { id: rule.id } } }
     rule.prompt = field(args, '--prompt')
-    return { result: { automation: rule } }
+    return { ok: true, result: { automation: rule } }
   }
   const stop = await install(
     host,
     {
       queryCli,
+      listGhRepos: async owner => mock.gh?.(owner) ?? [],
       loadBots: async () => mock.directory,
       loadModels: async () => [],
       trigger: async (url, command) => {
@@ -419,11 +431,11 @@ for (const preset of ['semi-auto', 'auto'])
       const create = calls.find((r) => r[1] === 'create')
       assert.match(
         field(create, '--on'),
-        /body.source=relaypod.*body.title.*body.action.*body.itemNumber.*body.highRisk.*body.note/
+        /where="body.source = relaypod".*body.title.*body.action.*body.itemNumber.*body.highRisk.*body.note/
       )
       assert.deepEqual(
         calls.map((r) => r[1]),
-        ['list', 'trigger-options', 'create']
+        ['list', 'list', 'trigger-options', 'create', 'list', 'list']
       )
       const update = await rpc('bot.bootstrap', input)
       assert.equal(update.automationAction, 'updated')
@@ -471,8 +483,8 @@ test('remote pending queue, retries, optimistic decisions, native confirmation a
   assert.equal(view.stats.needsYou, 1)
   assert.equal(view.stats.merged, 1)
   assert.doesNotMatch(JSON.stringify(view), /local secret|term_secret/)
-  await assert.rejects(rpc('worker.focus', { dispatchId: 'ctx_r' }), /Remote Host.*feature\/42/)
-  await assert.rejects(rpc('order.openWorkspace', { workspaceId: 'id42' }), /远端/)
+  await assert.rejects(rpc('worker.focus', { environment, dispatchId: 'ctx_r' }), /未能确认/)
+  await assert.rejects(rpc('order.openWorkspace', { environment, workspaceId: 'id42' }), /未能确认/)
   await assert.rejects(rpc('worktree.adopt', { ...(await guard()), workspaceId: 'id42' }), /远端/)
   assert.deepEqual(opened, [])
   for (const title of [
@@ -653,4 +665,311 @@ test('remote steering requires an exact paired environment and a fresh dispatch,
   await assert.rejects(rpc('worker.steer', input))
   assert.deepEqual(calls.filter(a => a[1] === 'send'), [['orchestration', 'send', '--to', 'dispatch:ctx_r',
     '--subject', 'Relaypod Steer', '--body', input.message, '--environment', environment, '--json']])
+})
+
+const focusInput = { environment, dispatchId: 'ctx_r', terminalId: null }
+const switched = { ok: true, result: { focus: { navigated: true } } }
+
+test('remote thread resolves only on demand and retries unique, paired handles until confirmed', async t => {
+  const { rpc, mock, calls, opened } = await fixture(t)
+  await rpc('bot.bootstrap', { botId, preset: 'auto' })
+  mock.items = [{ ...item, links: [{ kind: 'dispatch', ref: 'ctx_r' }] }]
+  mock.worker.worktreeId = 'repo::/fixture/tree'
+  mock.detail = {
+    dispatch: { id: 'ctx_r', assigneeHandle: 'structworker_a', processIncarnation: 'structured:s1',
+      assigneePaneKey: 'structured-agent-session-s1:pane' },
+    worker: { dispatchId: 'ctx_r', agentTerminalHandle: 'structworker_a', worktreeId: mock.worker.worktreeId,
+      effects: [
+        { kind: 'terminal', role: 'helper', sessionId: 'other' },
+        { kind: 'terminal', role: 'agent', action: 'created', id: 'structworker_a',
+          sessionId: 's1', surface: 'background' }
+      ] },
+    terminalResource: { endpointIncarnation: 'structured:s1', terminalHandle: 'term_final' }
+  }
+  mock.switch = handle => {
+    if (handle === 'structworker_a') throw Error('private stderr')
+    return handle === 'term_final' ? switched : { ok: true, result: { navigated: true, focus: { navigated: false } } }
+  }
+  const view = await rpc('snapshot')
+  assert.equal(view.orders[0].dispatchId, 'ctx_r')
+  const thread = view.roleThreads.reviewer[0]
+  assert.equal(thread.dispatchId, 'ctx_r')
+  assert.equal(thread.terminalId, null)
+  assert.equal(calls.some(a => a[1] === 'worker-show'), false)
+  calls.length = 0
+  assert.deepEqual(await rpc('worker.focus', { ...focusInput, workspaceId: thread.workspaceId }),
+    { switched: 'thread' })
+  assert.deepEqual(calls, [
+    ['orchestration', 'worker-show', '--environment', environment, '--dispatch', 'ctx_r', '--full', '--json'],
+    ...['orca_session_id:s1', 'structworker_a', 'term_final'].map(handle =>
+      ['terminal', 'switch', '--environment', environment, '--terminal', handle, '--json'])
+  ])
+  assert.equal(thread.workspaceId, mock.worker.worktreeId)
+  assert.deepEqual(opened, [])
+})
+
+test('remote workspace and verified terminal shortcuts use only the matching live Worker', async t => {
+  const { rpc, mock, calls, opened } = await fixture(t)
+  await rpc('bot.bootstrap', { botId, preset: 'auto' })
+  mock.worker.terminalId = 'term_known'
+  mock.switch = () => switched
+  await rpc('snapshot')
+  calls.length = 0
+  assert.deepEqual(await rpc('order.openWorkspace', { environment, workspaceId: 'id42' }), { switched: 'thread' })
+  assert.deepEqual(await rpc('worker.focus', { ...focusInput, terminalId: 'term_known' }), { switched: 'thread' })
+  await assert.rejects(rpc('worker.focus', { environment, terminalId: 'term_unlisted' }))
+  await assert.rejects(rpc('order.openWorkspace', { environment, workspaceId: 'wrong' }))
+  assert.deepEqual(calls.filter(a => a[0] === 'terminal').map(a => field(a, '--terminal')), ['term_known', 'term_known'])
+  assert.deepEqual(opened, [])
+})
+
+test('remote focus refuses unsafe input, mismatched hosts and demo requests before calling the CLI', async t => {
+  const { rpc, calls, opened } = await fixture(t)
+  await rpc('bot.bootstrap', { botId, preset: 'auto' })
+  calls.length = 0
+  for (const change of [{ environment: '--json' }, { environment: 'other' }, { environment: 'local' },
+    { environment: undefined }, { dispatchId: 'ctx_x --full' }, { terminalId: 'active' },
+    { terminalId: 'term_x;id' }, { terminalId: '--help' }, { demoMode: true }, { handle: 'term_x' }])
+    await assert.rejects(rpc('worker.focus', { ...focusInput, ...change }))
+  await assert.rejects(rpc('order.openWorkspace', { environment: '--help', workspaceId: 'id42' }))
+  await rpc('demo.load')
+  await assert.rejects(rpc('worker.focus', focusInput))
+  await assert.rejects(rpc('order.openWorkspace', { environment, workspaceId: 'id42' }))
+  assert.deepEqual(calls, [])
+  assert.deepEqual(opened, [])
+})
+
+for (const empty of [false, true])
+  test('remote non-navigation is localized and private, empty handles = ' + empty, async t => {
+    const { rpc, mock, calls, opened } = await fixture(t)
+    await rpc('bot.bootstrap', { botId, preset: 'auto' })
+    mock.detail.worker.worktreeId = '/private/tree'
+    mock.detail.worker.agentTerminalHandle = empty ? '--json' : 'structworker_a'
+    mock.detail.dispatch = { assigneeHandle: empty ? '--help' : 'structworker_a',
+      processIncarnation: empty ? 'structured:--bad' : 'structured:s1' }
+    for (const [locale, pattern] of [['zh', /未能确认/], ['en', /could not confirm/i], ['ja', /確認できません/]]) {
+      await assert.rejects(rpc('worker.focus', { ...focusInput, workspaceId: '/private/tree', locale }), err => {
+        assert.match(err.message, pattern)
+        assert.doesNotMatch(err.message, /private|stderr|term_secret/)
+        return true
+      })
+    }
+    assert.equal(calls.filter(a => a[0] === 'terminal').length, empty ? 0 : 6)
+    assert.deepEqual(opened, [])
+  })
+
+test('remote Config and quick switches save locally with no managed rules and never create one', async t => {
+  const { rpc, guard, mock, calls } = await fixture(t)
+  mock.directory = parseBots([{ ...bot, linked: [] }], true)
+  const { stateFile } = await rpc('bot.attach', { ...(await guard()), botId, mode: 'workflow', environment })
+  mock.rules = Array.from({ length: 8 }, (_, i) => ({
+    id: 'schedule-' + i, name: 'Scheduled job', enabled: true, bot: { botId, runsIn: 'chat', resultsTo: 'chat' },
+    on: [], prompt: 'Unrelated'
+  }))
+  mock.rules.push({ id: 'foreign', name: 'Relaypod 调度唤醒', enabled: true, bot: { botId: 'other' } })
+  mock.rules.push({ id: 'schedule-copy', name: 'Relaypod 调度唤醒', bot: { botId }, on: [], enabled: true })
+  const initial = await rpc('snapshot', snapshotArgs)
+  assert.equal(initial.bootstrap.automation.exists, false)
+  assert.equal(initial.githubStatus.connected, false)
+  assert.equal(initial.githubStatus.managedAutomation, null)
+  assert.equal(initial.githubStatus.stale, false)
+  for (const config of [
+    { maxConcurrency: 5, maxAutoRetries: 0, roles: {
+      developer: { agent: 'codex', model: 'remote-x', effortMap: { medium: 'high' } }
+    } },
+    { mode: 'auto' },
+    { mergePolicy: 'auto-merge-after-review' }
+  ]) {
+    const context = await guard()
+    calls.length = 0
+    mock.offline = 'automations create'
+    const result = await rpc('config.save', { ...context, ...(config.roles && { stateFile }), config })
+    assert.equal(result.revision, context.revision + 1)
+    assert.deepEqual(calls.filter(a => ['webhooks', 'automations'].includes(a[0])).map(a => a.slice(0, 2)).sort(),
+      [['automations', 'list'], ['webhooks', 'list']])
+  }
+  const { config } = readState(stateFile)
+  assert.equal(config.roles.developer.model, 'remote-x')
+  assert.equal(config.roles.developer.effortMap.medium, 'high')
+  assert.equal(config.maxConcurrency, 5)
+  assert.equal(config.maxAutoRetries, 0)
+  assert.equal(config.mode, 'auto')
+  assert.equal(config.mergePolicy, 'auto-merge-after-review')
+})
+
+test('remote policy preflight refuses stale, incomplete and inconsistent inventories before any edit', async t => {
+  const { rpc, guard, mock, calls } = await fixture(t)
+  const { stateFile } = await rpc('bot.bootstrap', { botId, preset: 'auto' })
+  const before = readFileSync(stateFile, 'utf8')
+  const context = await guard()
+  const rule = mock.rules[0]
+  for (const change of [{ offline: 'webhooks list' }, { offline: 'automations list' },
+    { ruleStatus: { stale: true } }, { ruleStatus: { truncated: true } }, { hookStatus: { stale: true } },
+    { ruleStatus: { automations: [{ ...rule, botId: undefined, bot: { botId: 'other' } }] } },
+    { ruleStatus: { automations: [null] } }]) {
+    Object.assign(mock, { offline: '', ruleStatus: {}, hookStatus: {} }, change)
+    calls.length = 0
+    await assert.rejects(rpc('config.save', { ...context, config: { mode: 'semi-auto' } }), /查询.*本机配置未保存/)
+    assert.equal(readFileSync(stateFile, 'utf8'), before)
+    assert.equal(calls.some(a => ['create', 'edit'].includes(a[1])), false)
+  }
+})
+
+test('paired policy edits confirm both owned rules and report partial failures without committing locally', async t => {
+  const { rpc, guard, mock, calls } = await fixture(t)
+  const { stateFile } = await rpc('bot.bootstrap', { botId, preset: 'auto' })
+  await rpc('github.save', { ...(await guard()), enabled: true, repo: 'org/example',
+    events: ['issue_opened'], fromAuthor: null })
+  for (const rule of mock.rules) {
+    rule.bot = { botId, runsIn: 'chat', resultsTo: 'chat' }
+    delete rule.botId
+  }
+  const context = await guard()
+  const before = readFileSync(stateFile, 'utf8')
+  const config = { maxConcurrency: 6, mode: 'semi-auto' }
+  for (const [failEdit, ignoreEdit, locale, pattern] of [
+    ['auto-wake', '', 'zh', /唤醒规则.*本机配置未保存/],
+    ['', 'auto-wake', 'en', /wake rule.*local settings/i],
+    ['auto-github', '', 'ja', /GitHub.*ローカル設定/],
+    ['', 'auto-github', 'zh', /GitHub.*本机配置未保存/]
+  ]) {
+    Object.assign(mock, { failEdit, ignoreEdit })
+    calls.length = 0
+    await assert.rejects(rpc('config.save', { ...context, config, locale }), err => {
+      assert.match(err.message, pattern)
+      assert.doesNotMatch(err.message, /private|stderr/)
+      return true
+    })
+    assert.equal(readFileSync(stateFile, 'utf8'), before)
+    assert.equal(calls.some(a => a[1] === 'create'), false)
+  }
+  mock.ignoreEdit = ''
+  calls.length = 0
+  await rpc('config.save', { ...context, config })
+  assert.deepEqual(calls.filter(a => a[1] === 'edit').map(a => a[4]), ['auto-wake', 'auto-github'])
+  for (const rule of mock.rules) assert.match(rule.prompt, /"maxConcurrency":6/)
+  assert.match(mock.rules[1].prompt, /"repo":"org\/example"/)
+  assert.equal(readState(stateFile).config.maxConcurrency, 6)
+})
+
+test('remote policy sync recognizes a renamed webhook by its exact event filter, ignoring unrelated events', async t => {
+  const { rpc, guard, mock, calls } = await fixture(t)
+  await rpc('bot.attach', { ...(await guard()), botId, mode: 'workflow', environment })
+  mock.rules = ['relaypod-extra', 'relaypod'].map((value, i) => ({
+    id: 'rule-' + i, enabled: true, name: 'Renamed', bot: { botId },
+    on: [{ source: 'webhook', event: 'call', where: [{ path: 'body.source', op: '=', values: [value] }] }]
+  }))
+  await rpc('config.save', { ...(await guard()), config: { mode: 'auto' } })
+  assert.deepEqual(calls.filter(a => ['edit', 'create'].includes(a[1])).map(a => [a[1], a[4]]),
+    [['edit', 'rule-1']])
+})
+
+test('a shared remote Worktree requires selection of a specific thread', async t => {
+  const { rpc, guard, mock, calls } = await fixture(t)
+  mock.otherWorkers = [
+    { id: 'second', state: 'working', dispatchId: 'ctx_second', title: 'Run', worktreeId: 'id42' }
+  ]
+  await rpc('bot.attach', { ...(await guard()), botId, mode: 'workflow', environment })
+  await assert.rejects(rpc('order.openWorkspace', { environment, workspaceId: 'id42' }), /选择具体线程/)
+  assert.equal(calls.some(a => ['switch', 'worker-show'].includes(a[1])), false)
+})
+
+test('a GitHub-only board updates the existing prompt without editing triggers or creating a wake rule', async t => {
+  const { rpc, guard, mock, calls } = await fixture(t)
+  const { stateFile } = await rpc('bot.attach', { ...(await guard()), botId, mode: 'workflow', environment })
+  await rpc('github.save', { ...(await guard()), enabled: true, repo: 'org/example',
+    events: ['issue_opened'], fromAuthor: null })
+  const input = { ...(await guard()), config: { maxConcurrency: 4 } }
+  calls.length = 0
+  await rpc('config.save', input)
+  const writes = calls.filter(a => ['edit', 'create'].includes(a[1]))
+  assert.equal(writes.length, 1)
+  assert.deepEqual(writes[0].slice(0, 6), ['automations', 'edit', '--environment', environment, 'auto-github', '--prompt'])
+  assert.equal(writes[0].includes('--on'), false)
+  assert.equal(mock.hooks.length, 0)
+  assert.equal(readState(stateFile).config.maxConcurrency, 4)
+})
+
+test('paired bootstrap accepts bare IDs, invalidates a warm empty snapshot and reuses a rule during hook lag', async t => {
+  const { rpc, mock, calls } = await fixture(t)
+  const input = { botId, environment, preset: 'auto' }
+  mock.bare = true
+  const owners = []
+  mock.gh = owner => { owners.push(owner); return [{ nameWithOwner: owner + '/other' }] }
+  await rpc('snapshot')
+  assert.equal((await rpc('bot.bootstrap', input)).automationAction, 'created')
+  const view = await rpc('snapshot')
+  assert.equal(view.bootstrap.skillStatus, 'current')
+  assert.equal(view.bootstrap.automation.exists, true)
+  assert.deepEqual(view.githubStatus.repoCandidates, ['org/example', 'org/other'])
+  await rpc('snapshot')
+  await rpc('snapshot', snapshotArgs)
+  assert.deepEqual(owners, ['org', 'org'])
+  mock.hooks = []
+  await rpc('bot.bootstrap', input)
+  assert.equal(calls.filter(a => a[1] === 'create').length, 1)
+  assert.equal((await rpc('snapshot')).bootstrap.skillStatus, 'current')
+  await rpc('demo.load')
+  assert.deepEqual((await rpc('snapshot', snapshotArgs)).githubStatus.accounts, ['demo'])
+  assert.equal(owners.length, 2)
+})
+
+test('paired bootstrap localizes inventory, create, readback and edit failures without leaking CLI output', async t => {
+  const { rpc, mock, calls } = await fixture(t)
+  const run = locale => rpc('bot.bootstrap', { botId, environment, preset: 'auto', locale })
+  const rejects = (locale, pattern) => assert.rejects(run(locale), error => {
+    assert.match(error.message, pattern)
+    assert.doesNotMatch(error.message, /private|stderr|sensitive/)
+    if (locale === 'en') assert.doesNotMatch(error.message, /\p{Script=Han}/u)
+    return true
+  })
+  mock.offline = 'automations list'
+  await rejects('zh', /清单查询失败/)
+  assert.equal(calls.some(a => a[1] === 'create'), false)
+  mock.offline = ''
+  mock.failCreate = 'invalid_argument'
+  await rejects('en', /create.*wake.*invalid_argument/i)
+  mock.failCreate = 'private'
+  await rejects('ja', /起動ルール.*作成/)
+  mock.failCreate = ''
+  mock.lostPrompt = true
+  await rejects('zh', /回读核验失败/)
+  assert.notEqual((await rpc('snapshot')).bootstrap.skillStatus, 'current')
+  mock.failEdit = 'auto-wake'
+  await rejects('en', /edit.*wake/i)
+  assert.equal(mock.rules.length, 1)
+})
+
+test('paired bootstrap verifies the enabled GitHub prompt and refuses unconfirmed updates', async t => {
+  const { rpc, guard, mock } = await fixture(t)
+  const input = { botId, environment, preset: 'auto' }
+  await rpc('bot.bootstrap', input)
+  await rpc('github.save', { ...(await guard()), enabled: true, repo: 'org/example',
+    events: ['issue_opened'], fromAuthor: null })
+  mock.rules[1].prompt = 'old'
+  mock.ignoreEdit = 'auto-github'
+  await assert.rejects(rpc('bot.bootstrap', input), /回读核验失败/)
+  assert.notEqual((await rpc('snapshot')).bootstrap.skillStatus, 'current')
+  mock.ignoreEdit = ''
+  await rpc('bot.bootstrap', input)
+  assert.match(mock.rules[1].prompt, /"repo":"org\/example"/)
+  assert.equal((await rpc('snapshot')).bootstrap.skillStatus, 'current')
+  assert.equal(mock.rules.length, 2)
+})
+
+test('a conflicting webhook or an ambiguous wake inventory blocks bootstrap before any writes', async t => {
+  const { rpc, mock, calls } = await fixture(t)
+  const input = { botId, environment, preset: 'auto' }
+  await rpc('bot.bootstrap', input)
+  const rule = mock.rules[0]
+  for (const rules of [
+    [{ ...rule, bot: { botId: 'other' } }],
+    [{ ...rule, on: [{ source: 'webhook', event: 'call', where: 'body.source = another' }] }],
+    [rule, { ...rule, id: 'duplicate' }]
+  ]) {
+    mock.rules = rules
+    calls.length = 0
+    await assert.rejects(rpc('bot.bootstrap', input), /清单查询失败/)
+    assert.equal(calls.some(a => a[1] === 'edit' || a[1] === 'create'), false)
+  }
 })

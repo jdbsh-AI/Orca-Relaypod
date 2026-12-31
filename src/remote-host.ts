@@ -3,8 +3,10 @@ import {
   cached,
   createGithubBridge,
   inspectWorkerHandle,
+  listGhRepos,
   pairedQuery,
   parseWorker,
+  switchTerminal,
   validEnvironment,
   withLocation
 } from './bridge.ts'
@@ -48,7 +50,7 @@ function parseSpace(value: Row, environment: string): Space[] {
   ]
 }
 
-function remoteHost(bot: BotDirectoryItem, query: ReturnType<typeof pairedQuery>) {
+function remoteHost(bot: BotDirectoryItem, query: ReturnType<typeof pairedQuery>, gh: typeof listGhRepos) {
   const { id, environment } = bot
   check(validEnvironment(environment), '远端主机无效')
   const items = cached(
@@ -146,19 +148,28 @@ function remoteHost(bot: BotDirectoryItem, query: ReturnType<typeof pairedQuery>
       get = cached(() => inspectWorkerHandle(dispatchId, query), null, 4000)
       handles.set(dispatchId, get)
     }
-    return (await get()).value
+    const result = await get()
+    return result.stale ? null : result.value
   }
+  const bootstrap = createBootstrapBridge(query, environment)
+  const github = createGithubBridge(query, bot, gh)
   return {
     read,
     items,
     models,
     worker,
-    ...createBootstrapBridge(query, environment),
-    ...createGithubBridge(query, bot)
+    workers,
+    switchTerminal: (handle: string) => switchTerminal(handle, query),
+    ...bootstrap,
+    ...github,
+    ensureWakeAutomation: (...args: Parameters<typeof bootstrap.ensureWakeAutomation>) =>
+      bootstrap.ensureWakeAutomation(...args).finally(github.invalidateGithub),
+    syncGithubAutomation: (params: Parameters<typeof github.syncGithubAutomation>[0]) =>
+      github.syncGithubAutomation(params).finally(bootstrap.invalidatePolicies)
   }
 }
 
-export function remoteHosts(query: typeof queryLocalCli) {
+export function remoteHosts(query: typeof queryLocalCli, gh = listGhRepos) {
   const buckets = new Map<string, ReturnType<typeof remoteHost>>()
   return (id: string, environment: string, directory: Awaited<ReturnType<typeof loadBots>>) => {
     const cli = pairedQuery(id, environment, directory, query)
@@ -166,7 +177,7 @@ export function remoteHosts(query: typeof queryLocalCli) {
     const key = JSON.stringify([id, environment, bot.name, !!bot.githubLinked])
     let bucket = buckets.get(key)
     if (!bucket) {
-      bucket = remoteHost(bot, cli)
+      bucket = remoteHost(bot, cli, gh)
       buckets.set(key, bucket)
     }
     return bucket

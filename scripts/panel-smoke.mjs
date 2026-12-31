@@ -51,7 +51,9 @@ const instructions = []
 const github = {
   connected: false,
   managedAutomation: null,
-  repoCandidates: ['org/repo', 'x"><img src=x>'],
+  accounts: ['org', 'long'.repeat(9)],
+  repoEntries: [{ nameWithOwner: 'org/repo', source: 'orca-repo', isPrivate: true }],
+  repoCandidates: ['org/repo', 'org/' + 'abcdefghij'.repeat(10), 'x"><img src=x>'],
   stale: false
 }
 const githubSaves = []
@@ -97,6 +99,7 @@ const host = {
 const stop = await install(
   host,
   {
+    listGhRepos: async () => [],
     queryCli: async (args) => {
       if (args[1] === 'send') {
         instructions.push(args)
@@ -137,7 +140,7 @@ const stop = await install(
         if (args[1] === 'trigger-options') return { result: { connected: ['github'] } }
         if (args[1] === 'list') return { result: { automations: remoteRule ? [remoteRule] : [] } }
         assert.equal(args[1], 'create')
-        remoteRule = { id: 'wake', prompt: args[args.indexOf('--prompt') + 1] }
+        remoteRule = { id: 'wake', bot: { botId: 'remote' }, enabled: true, prompt: args[args.indexOf('--prompt') + 1] }
         return { result: { automation: remoteRule } }
       }
       if (args[0] === 'repo')
@@ -169,8 +172,7 @@ const stop = await install(
     },
     loadBotHomeSession: async () => 'home',
     inspectWorkerHandle: async () => ({
-      agentTerminalHandle: null,
-      sessionId: 'smoke',
+      handles: ['orca_session_id:smoke'],
       surface: 'background',
       released: false,
       worktreeId: null
@@ -392,6 +394,9 @@ try {
       const doc = document.documentElement
       if (doc.lang !== lang || doc.scrollWidth !== innerWidth || document.body.scrollWidth !== innerWidth)
         issues.push([doc.lang, doc.scrollWidth, document.body.scrollWidth])
+      const picker = document.querySelector('select#githubRepos')
+      if (picker && (picker.getBoundingClientRect().right > innerWidth || picker.clientWidth < 100))
+        issues.push(['Repository picker width', picker.clientWidth])
       const content = [...document.querySelectorAll('header,main,dialog')].map(el =>
         [el.textContent, ...[...el.querySelectorAll('[title],[placeholder],[aria-label]')].flatMap(n =>
           [n.title, n.placeholder, n.getAttribute('aria-label')])].join(' ')
@@ -438,6 +443,10 @@ try {
           if (view === 'loop') {
             await p.waitForSelector('.decision:has-text("' + decision + '")')
             assert.equal(await p.locator('.decision .choice').count(), 6)
+          }
+          if (view === 'config') {
+            assert.equal(await p.locator('select#githubRepos option[value="demo/board"]').count(), 1)
+            assert.equal(await p.locator('[data-action=saveGithub]').count(), 0)
           }
           await layout(view, tag, lang, theme, width)
           if (view === 'map') {
@@ -486,6 +495,7 @@ try {
           await p.evaluate(() => refresh(true))
           if (view === 'connected') {
             await tab('config')
+            assert.equal(await p.locator('select#githubRepos option[value="org/repo"]').count(), 1)
             await p.locator('#bot details').evaluateAll(nodes => nodes.forEach(n => { n.open = true }))
           } else assert.equal(await p.locator('main.guide').count(), 1)
           await layout(view, tag, lang, theme, width)
@@ -800,7 +810,16 @@ try {
   await p.waitForSelector('#github:has-text("未配置")')
   await checkGithub()
   assert.equal(await p.locator('#github img').count(), 0)
-  assert.equal(await p.locator('#githubRepos option').count(), 2)
+  assert.equal(await p.locator('select#githubRepos option').count(), 4)
+  await p.selectOption('#githubRepos', 'org/repo')
+  assert.equal(await p.inputValue('#githubRepo'), 'org/repo')
+  await p.fill('#githubRepo', 'org/custom')
+  assert.equal(await p.inputValue('#githubRepos'), '')
+  await p.fill('#githubRepo', 'ORG/REPO')
+  assert.equal(await p.inputValue('#githubRepos'), 'org/repo')
+  await p.click('[data-action=refreshGithub]')
+  await p.waitForSelector('[data-action=refreshGithub]:enabled')
+  assert.equal(await p.inputValue('#githubRepo'), 'ORG/REPO')
   assert.equal(await p.locator('#github input:checked').count(), 2)
   await p.check('#githubEnabled')
   await p.fill('#githubRepo', 'org/repo')

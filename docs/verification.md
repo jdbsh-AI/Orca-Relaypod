@@ -1,4 +1,4 @@
-# Relaypod v1.1.0 verification
+# Relaypod v1.1.1 verification
 
 The release candidate is a self-contained Orca plugin. The repository root contains the v2 manifest, MIT license, Worker, HTML panel, scheduler instructions and CLI. No build or npm install is required to run it.
 
@@ -6,17 +6,26 @@ The release candidate is a self-contained Orca plugin. The repository root conta
 
 | Check | Result |
 | --- | --- |
-| Node 24 tests | 124 passed, no failures or skips |
-| Orca test runner | 184 passed, including the 124 Node tests and 60 Worker tests |
+| Node 24.24.0 tests | 148 passed, no failures or skips |
+| Orca test runner | 208 passed, including the 148 Node tests and 60 Worker tests. No failures or skips. |
 | Orca types, validation, inspection and checks | Types generated. All three checks returned `valid: true` with no errors or reported warnings. |
-| TypeScript | Strict type checking passed with no output emitted |
-| Release entry | Root-level version `1.1.0` with no subdirectory required |
+| TypeScript | TypeScript 5.9.3 passed `--strict --noEmit` with zero errors |
+| Release entry | Root-level version `1.1.1` from committed HEAD. The entry omits `sourcePath` and includes a 64-digit hexadecimal `contentHash` |
+| Packaging | Privacy keyword scan across all 37 tracked text files found no real host or Bot names, private project identifiers, personal paths or credentials. Git whitespace checks passed. |
+
+Run `orca plugin release-entry . --json` on the release commit to reproduce the full hash. Editing this document changes the hashed content.
+
+## Previous checks retained for reference
+
+The browser, heatmap, documentation and visual asset checks below were not repeated for this release.
+
+| Check | Result |
+| --- | --- |
 | Browser | Chrome at 1× and 2×, light and dark, English, Simplified Chinese and Japanese, 300/320/380 CSS pixels. No horizontal overflow in the 36 combinations. The expanded Steer input, reconciliation actions and unsupported locale fallback also passed. |
 | Merge heatmap | 6 four-hour slots, 7 weekdays, 30 daily cells in 3 rows and 12 historical intervals. Click, Enter, Space, focus retention and refresh checks passed. |
 | Documentation | Local links and temporary-ledger examples checked in all three languages |
-| Packaging | Tracked release files passed the privacy keyword scan and Git whitespace checks |
 
-The browser exercises the real panel and Worker with simulated Orca services. Tests cover local and paired Bot selection, store isolation, Webhook handling, GitHub intake, decision reconciliation, exact-SHA admission, retry limits and timestamp handling. Panel tests verify that refreshes preserve all three tabs and that the first click switches views while requests are pending. The navigation tests simulate both development and installed plugin keys. Live installation, marketplace indexing, external delivery and remote Bot execution are outside these checks.
+The browser smoke test exercises the real panel and Worker with simulated Orca services. Tests cover local and paired Bot selection, store isolation, Webhook handling, GitHub intake, decision reconciliation, exact-SHA admission, retry limits and timestamp handling. Panel tests verify that refreshes preserve all three tabs and that the first click switches views while requests are pending. The navigation tests simulate both development and installed plugin keys. Live installation, marketplace indexing, external delivery and remote Bot execution are outside these checks.
 
 ## Recovery and Worker controls
 
@@ -51,10 +60,10 @@ orca plugin release-entry . --json
 git diff --check
 ```
 
-The release entry reads committed HEAD. For optional checks, keep TypeScript, `@types/node` and Playwright in an external tools directory. Set `TOOLS` to its `node_modules` directory and install Chrome separately.
+The release entry reads committed HEAD. To reproduce the type check and optional browser checks, keep TypeScript, `@types/node` and Playwright in an external tools directory. Set `TOOLS` to its `node_modules` directory and install Chrome separately.
 
 ```sh
-"$TOOLS/.bin/tsc" --noEmit --typeRoots "$PWD/.orca/types,$TOOLS/@types"
+"$TOOLS/.bin/tsc" --strict --noEmit --typeRoots "$PWD/.orca/types,$TOOLS/@types"
 for scale in 1 2; do
   PLAYWRIGHT_MODULE="$TOOLS/playwright" RELAYPOD_DPR="$scale" node scripts/panel-smoke.mjs
 done
