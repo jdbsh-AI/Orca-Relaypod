@@ -24,6 +24,7 @@ try {
       window.fixture = snapshot
       window.orca = { locale, plugin: { request: async name => {
         if (name === 'factory.snapshot') return structuredClone(snapshot)
+        if (name === 'factory.update.check') return { installKind: 'dev', status: 'dev' }
         if (name === 'factory.item.answer') return { sent: true }
         throw Error(name)
       } } }

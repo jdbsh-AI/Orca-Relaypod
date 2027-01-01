@@ -331,7 +331,7 @@ async function fixture(t, { earlyContext, readContext = () => null } = {}) {
   }
   async function guard() {
     const { stateFile, revision } = await rpc('snapshot')
-    return { sourceFile: stateFile, revision, demo: false }
+    return { sourceFile: stateFile, revision }
   }
   return { rpc, guard, home, calls, mock, secrets, deliveries, opened }
 }
@@ -568,7 +568,7 @@ test('remote pending queue, retries, optimistic decisions, native confirmation a
   assert.equal(deliveries.length, 3)
 })
 
-test('remote GitHub intake follows host policy and demo/observe never write remote rules', async (t) => {
+test('remote GitHub intake follows host policy and observers never write remote rules', async (t) => {
   const { rpc, guard, mock, deliveries } = await fixture(t)
   await rpc('bot.attach', { ...(await guard()), botId, mode: 'observe' })
   const input = { enabled: true, repo: 'org/example', events: ['issue_opened'], fromAuthor: null }
@@ -585,10 +585,6 @@ test('remote GitHub intake follows host policy and demo/observe never write remo
   assert.doesNotMatch(mock.rules[1].prompt, /factory-ctl|\.relaypod/)
   await rpc('config.save', { ...(await guard()), config: { mode: 'auto' } })
   assert.match(mock.rules[1].prompt, /"mode":"auto"/)
-  await rpc('demo.load')
-  await assert.rejects(rpc('bot.bootstrap', { botId, preset: 'auto' }))
-  await assert.rejects(rpc('webhook.test', { intent: 'wake' }))
-  await assert.rejects(rpc('github.save', input))
   assert.equal(deliveries.length, 0)
 })
 
@@ -667,8 +663,6 @@ test('remote steering requires an exact paired environment and a fresh dispatch,
   assert.deepEqual(await rpc('worker.steer', input), { ok: true, messageId: 'msg_remote' })
   mock.offline = 'bot work'
   await assert.rejects(rpc('worker.steer', input))
-  await rpc('demo.load')
-  await assert.rejects(rpc('worker.steer', input))
   assert.deepEqual(calls.filter(a => a[1] === 'send'), [['orchestration', 'send', '--to', 'dispatch:ctx_r',
     '--subject', 'Relaypod Steer', '--body', input.message, '--environment', environment, '--json']])
 })
@@ -731,7 +725,7 @@ test('remote workspace and verified terminal shortcuts use only the matching liv
   assert.deepEqual(opened, [])
 })
 
-test('remote focus refuses unsafe input, mismatched hosts and demo requests before calling the CLI', async t => {
+test('remote focus refuses unsafe input, mismatched hosts and obsolete flags before calling the CLI', async t => {
   const { rpc, calls, opened } = await fixture(t)
   await rpc('bot.bootstrap', { botId, preset: 'auto' })
   calls.length = 0
@@ -740,9 +734,6 @@ test('remote focus refuses unsafe input, mismatched hosts and demo requests befo
     { terminalId: 'term_x;id' }, { terminalId: '--help' }, { demoMode: true }, { handle: 'term_x' }])
     await assert.rejects(rpc('worker.focus', { ...focusInput, ...change }))
   await assert.rejects(rpc('order.openWorkspace', { environment: '--help', workspaceId: 'id42' }))
-  await rpc('demo.load')
-  await assert.rejects(rpc('worker.focus', focusInput))
-  await assert.rejects(rpc('order.openWorkspace', { environment, workspaceId: 'id42' }))
   assert.deepEqual(calls, [])
   assert.deepEqual(opened, [])
 })
@@ -917,8 +908,6 @@ test('paired bootstrap accepts bare IDs, invalidates a warm empty snapshot and r
   await rpc('bot.bootstrap', input)
   assert.equal(calls.filter(a => a[1] === 'create').length, 1)
   assert.equal((await rpc('snapshot')).bootstrap.skillStatus, 'current')
-  await rpc('demo.load')
-  assert.deepEqual((await rpc('snapshot', snapshotArgs)).githubStatus.accounts, ['demo'])
   assert.equal(owners.length, 2)
 })
 
@@ -1044,7 +1033,7 @@ test('answer verifies live Item and builds bounded, clean answers from authorita
   await rpc('bot.bootstrap', { botId, preset: 'auto' })
   const { revision, focusRevision, stateFile: sourceFile } = await rpc('snapshot')
   const data = {
-    revision, focusRevision, sourceFile, demo: false, botId, environment,
+    revision, focusRevision, sourceFile, botId, environment,
     itemNumber: 37, questionEventId: 'e37',
     answers: [{ choices: [2], text: 'a\n\0b' + 'x'.repeat(2200) }, { choices: [1, 2], text: 'also here' }]
   }
@@ -1072,11 +1061,6 @@ test('answer verifies live Item and builds bounded, clean answers from authorita
   assert.match(body.note, /also here/)
   assert.doesNotMatch(body.note, /[\x00-\x1f]/)
   assert.ok(body.note.length <= 2000 && body.note.length > 1000)
-  await rpc('demo.load')
-  const before = calls.length
-  await assert.rejects(send({ demo: true }))
-  await rpc('snapshot')
-  assert.equal(calls.length, before)
   assert.equal(deliveries.length, 1)
 })
 
@@ -1173,7 +1157,7 @@ test('history keeps exact counts, pins released trees and guards paged archive b
   assert.ok(view.orders.some(o => o.orcaItemNumber === 90 && o.worktreeStillAlive))
   assert.deepEqual(view.orders.filter(o => o.stage === 'merged').slice(0, 20).map(o => o.orcaItemNumber),
     Array.from({ length: 20 }, (_, i) => 1199 - i))
-  const request = { demo: false, sourceFile: view.stateFile, revision: view.revision, archiveToken: view.archiveToken }
+  const request = { sourceFile: view.stateFile, revision: view.revision, archiveToken: view.archiveToken }
   const all = await rpc('orders.archive', request)
   assert.equal(all.total, 180)
   assert.equal(new Set([...view.orders, ...all.orders].map(o => o.id)).size, 202)
@@ -1183,9 +1167,6 @@ test('history keeps exact counts, pins released trees and guards paged archive b
   mock.items[0].title = 'Updated'
   const changed = await rpc('snapshot', { view: 'loop', refreshItems: true, ifNoneMatch: view.etag })
   assert.notEqual(changed.archiveToken, view.archiveToken)
-  await assert.rejects(rpc('orders.archive', request))
-  await assert.rejects(rpc('orders.archive', { ...request, archiveToken: changed.archiveToken, demoMode: true }))
-  await rpc('demo.load')
   await assert.rejects(rpc('orders.archive', request))
 })
 

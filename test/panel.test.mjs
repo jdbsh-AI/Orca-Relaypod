@@ -62,7 +62,6 @@ async function mount({
   webhookConfigured = false,
   bots = [],
   models = [],
-  demo = false
 } = {}) {
   const snapshot = {
     ...initialState(),
@@ -73,7 +72,6 @@ async function mount({
     githubStatus,
     bootstrap,
     models,
-    demo,
     focusedBot,
     focusRevision: 7,
     webhookConfigured,
@@ -184,6 +182,7 @@ async function mount({
     setTimeout(fn, delay) {
       if ([2000, 5000].includes(delay)) { events.poll = fn; events.delay = delay }
       if (delay === 120) events.updated = fn
+      if (delay === 3500) events.updateCheck = fn
     }
   })
   const click = (dataset) => events.click({ target: { closest: () => ({ dataset }) } })
@@ -209,11 +208,11 @@ test('refresh, locale changes and Config snapshots preserve all three tab nodes'
   }
 })
 
-test('the persistent brand row updates Bot attribution and clears it for unbound and demo boards', async () => {
+test('the persistent brand row updates Bot attribution and clears it for unbound boards', async () => {
   const frame = await mount()
   const badge = frame.header.parts.affiliation
   const refresh = frame.header.parts.refresh
-  assert.match(frame.header.innerHTML, /Relaypod<\/h1>\s*<small [^>]*data-part="affiliation"><\/small>\s*<button [^>]*data-part="demo"/)
+  assert.match(frame.header.innerHTML, /Relaypod<\/h1>\s*<small [^>]*data-part="affiliation"><\/small>\s*<button [^>]*data-part="update"/)
   const check = expected => {
     assert.equal(frame.header.parts.affiliation, badge)
     assert.equal(frame.header.parts.refresh, refresh)
@@ -238,10 +237,6 @@ test('the persistent brand row updates Bot attribution and clears it for unbound
     await update()
     check(remote + ' · ' + environment + ' · ' + name)
   }
-  frame.snapshot.demo = true
-  await update()
-  check('')
-  frame.snapshot.demo = false
   delete frame.snapshot.config.attachedBot
   await update()
   check('')
@@ -450,12 +445,11 @@ test('wake carries the focus revision of the visible Map, including after a manu
   assert.equal(frame.payloads.at(-1).intent, 'wake')
 })
 
-test('the guide never offers a default-store preview or interrupts demo and attached boards', async () => {
+test('the guide never offers a default-store preview or interrupts attached boards', async () => {
   const focusedBot = { id: 'b', name: '规划', attached: false }
   const blank = await mount({ focusedBot })
   assert.doesNotMatch(blank.main.innerHTML, /临时查看|默认库/)
   for (const frame of [
-    await mount({ focusedBot, demo: true }),
     await mount({ focusedBot: { ...focusedBot, attached: true } }),
     await mount({ focusedBot: null })
   ]) {
@@ -793,7 +787,7 @@ test('Config uses the selected model catalog, saves fixed choices and updates Ma
   assert.doesNotMatch(other.main.innerHTML, /name="fixed"/)
 })
 
-test('Map threads escape labels, pass only navigation IDs and isolate demo clicks', async () => {
+test('Map threads escape labels, pass only navigation IDs', async () => {
   const roleThreads = {
     planner: [
       {
@@ -808,33 +802,26 @@ test('Map threads escape labels, pass only navigation IDs and isolate demo click
       }
     ]
   }
-  for (const demo of [false, true]) {
-    const frame = await mount({ roleThreads, demo })
-    const html = frame.main.innerHTML
-    assert.equal(html.match(/role-card is-working/g).length, 1)
-    assert.equal(html.match(/aria-expanded="false"/g).length, 5)
-    assert.equal(html.match(/配置此角色模型 →/g).length, 4)
-    assert.match(html, /data-value="scheduler">前往接入 Orca Bot →/)
-    assert.match(html, /调度<\/strong>[^]*?未接入 Bot<\/span>/)
-    assert.equal(html.match(/暂无运行中的 Worker 线程/g).length, 4)
-    assert.match(html, /plan &lt;A&gt;/)
-    assert.match(html, /a&quot;&lt;b/)
-    assert.doesNotMatch(html, />输出<|data-action="output"/)
-    assert.match(html, /class="thread" data-action="focus" data-value="planner" data-id="0"/)
-    frame.click({ action: 'focus', value: 'planner', id: '0' })
-    await new Promise(setImmediate)
-    if (demo) {
-      assert.deepEqual(frame.requests, ['factory.snapshot'])
-      assert.equal(frame['#toast'].textContent, '演示数据不支持跳转真实线程')
-    } else {
-      assert.deepEqual(frame.requests, ['factory.snapshot', 'factory.worker.focus'])
-      assert.deepEqual(
-        { ...frame.payloads.at(-1) },
-        { locale: 'zh', terminalId: null, dispatchId: 'ctx_p', workspaceId: 'w', botChatId: null }
-      )
-      assert.equal(frame['#toast'].textContent, '已打开所在工作区 Main')
-    }
-  }
+  const frame = await mount({ roleThreads })
+  const html = frame.main.innerHTML
+  assert.equal(html.match(/role-card is-working/g).length, 1)
+  assert.equal(html.match(/aria-expanded="false"/g).length, 5)
+  assert.equal(html.match(/配置此角色模型 →/g).length, 4)
+  assert.match(html, /data-value="scheduler">前往接入 Orca Bot →/)
+  assert.match(html, /调度<\/strong>[^]*?未接入 Bot<\/span>/)
+  assert.equal(html.match(/暂无运行中的 Worker 线程/g).length, 4)
+  assert.match(html, /plan &lt;A&gt;/)
+  assert.match(html, /a&quot;&lt;b/)
+  assert.doesNotMatch(html, />输出<|data-action="output"/)
+  assert.match(html, /class="thread" data-action="focus" data-value="planner" data-id="0"/)
+  frame.click({ action: 'focus', value: 'planner', id: '0' })
+  await new Promise(setImmediate)
+  assert.deepEqual(frame.requests, ['factory.snapshot', 'factory.worker.focus'])
+  assert.deepEqual(
+    { ...frame.payloads.at(-1) },
+    { locale: 'zh', terminalId: null, dispatchId: 'ctx_p', workspaceId: 'w', botChatId: null }
+  )
+  assert.equal(frame['#toast'].textContent, '已打开所在工作区 Main')
 })
 
 test('role gear uses self-contained SVG layers animated only on working cards', async () => {
@@ -865,15 +852,14 @@ test('GitHub intake is scoped to the attached workflow Bot and escapes every dyn
   const attachedBot = { botId: 'bot', name: 'Bot', mode: 'workflow' }
   const attack = '"><img src=x onerror=alert(1)>'
   const connected = { connected: true, accounts: [attack], repoCandidates: ['org/repo', attack], managedAutomation: null }
-  const open = async (config, githubStatus = connected, demo = false) => {
-    const frame = await mount({ config, githubStatus, demo })
+  const open = async (config, githubStatus = connected) => {
+    const frame = await mount({ config, githubStatus })
     frame.click({ action: 'tab', value: 'config' })
     await new Promise(setImmediate)
     return frame.main.innerHTML.split('id="github">')[1].split('</section>')[0]
   }
   for (const html of [
     await open({}),
-    await open({ attachedBot }, connected, true),
     await open({ attachedBot: { ...attachedBot, mode: 'observe' } })
   ]) {
     assert.match(html, /接入完整工作流 Bot/)
@@ -928,7 +914,6 @@ test('GitHub checkbox changes only the dedicated save payload and never accepts 
       events: ['pr_opened'],
       fromAuthor: 'dev',
       revision: 0,
-      demo: false,
       sourceFile: undefined
     })
   }
@@ -1088,11 +1073,10 @@ test('bootstrap escapes repository options, Bot fields and errors, and disables 
     automation: { exists: false },
     repoCandidates: [{ path: '/' + attack, name: attack }]
   }
-  const open = async (patch, demo = false) => {
+  const open = async (patch) => {
     const frame = await mount({
       bots: [{ id: 'bot', name: attack, purpose: attack }],
       bootstrap: { ...bootstrap, ...patch },
-      demo
     })
     frame.click({ action: 'tab', value: 'config' })
     await new Promise(setImmediate)
@@ -1115,7 +1099,6 @@ test('bootstrap escapes repository options, Bot fields and errors, and disables 
     /重新同步配置/
   )
   assert.match(await open({ isLocal: false, reason: attack }), /data-action="bootstrap" disabled[^]*&lt;img/)
-  assert.match(await open({}, true), /data-action="bootstrap" disabled[^]*演示模式/)
 })
 
 test('Git checks clear previous colors while loading, on error and when deselected', async () => {
@@ -1385,7 +1368,6 @@ test('remote Config and both header shortcuts send the same scoped save request'
   assert.ok(saves[2].config.roles.developer)
   for (const request of saves) {
     assert.equal(request.environment, attachedBot.environment)
-    assert.equal(request.demo, false)
     assert.equal(request.revision, frame.snapshot.revision)
   }
 })
@@ -1773,15 +1755,10 @@ test('preview restores before the first reply, stays read-only until both guards
   assert.ok(!data.has(prefix + 'local:studio1'))
   assert.ok([...data.values()].every(s => Buffer.byteLength(s) <= 25000))
   assert.doesNotMatch(JSON.stringify([...data]), /private|token|webhook|nativeDrafts|pendingAnswers|githubDraft|note/i)
-  const before = [...data]
-  live.snapshot.demoMode = true
-  live.snapshot.config.attachedBot.botId = 'demo'
-  await live.events.poll()
-  assert.deepEqual([...data], before)
   const reply = Promise.withResolvers()
   const pending = { 'factory.snapshot': reply }
   const initial = mount({ storage, config, pending })
-  reply.resolve({ ...live.snapshot, focusRevision: undefined, demoMode: false })
+  reply.resolve({ ...live.snapshot, focusRevision: undefined })
   const frame = await initial
   assert.match(frame.main.innerHTML, /class="card hub/)
   assert.equal(frame.header.parts.refresh['aria-busy'], 'true')
@@ -1822,4 +1799,38 @@ test('remote chat intake is collapsed and copies plain text only on request', as
   assert.deepEqual(frame.copied, [content])
   assert.match(frame['#toast'].textContent, /已复制远端 Skill/)
   assert.doesNotMatch(frame.main.innerHTML, /<img/)
+})
+
+test('update check waits for a visible frame, dismissal is version-specific and Config has no sample controls', async () => {
+  const data = new Map()
+  const storage = { getItem: key => data.get(key), setItem: (k, v) => data.set(k, v) }
+  const show = async (latestVersion, installKind = 'marketplace') => {
+    const pending = { 'factory.update.check': { promise: Promise.resolve({
+      available: true, status: 'available', currentVersion: '1.4.0', latestVersion, installKind,
+      releaseUrl: 'https://github.com/jdbsh-AI/Orca-Relaypod.evil/<img>'
+    }) } }
+    const frame = await mount({ storage, pending })
+    assert.deepEqual(frame.requests, ['factory.snapshot'])
+    frame.events.hidden = true
+    await frame.events.updateCheck()
+    assert.deepEqual(frame.requests, ['factory.snapshot'])
+    frame.events.hidden = false
+    await frame.events.visibilitychange()
+    await frame.events.updateCheck()
+    assert.equal(frame.requests.at(-1), 'factory.update.check')
+    frame.click({ action: 'tab', value: 'config' })
+    assert.doesNotMatch(frame.main.innerHTML + frame.header.innerHTML, /demo|演示|デモ|<img>|data-action="releaseNotes"/i)
+    return frame
+  }
+  const frame = await show('1.5.0')
+  assert.equal(frame.header.parts.update.textContent, '↑ v1.5.0')
+  assert.equal(frame.header.parts.update.hidden, false)
+  assert.match(frame.main.innerHTML, /有新版 v1.5.0/)
+  frame.click({ action: 'dismissUpdate' })
+  assert.equal(data.get('relaypod:dismissed-update'), '1.5.0')
+  assert.equal(frame.header.parts.update.hidden, true)
+  assert.equal((await show('1.5.0')).header.parts.update.hidden, true)
+  assert.equal((await show('1.6.0')).header.parts.update.hidden, false)
+  for (const kind of ['dev', 'folder', 'unsupported'])
+    assert.equal((await show('1.7.0', kind)).header.parts.update.hidden, true)
 })

@@ -19,13 +19,16 @@ import { mockHost, mountWorker, test } from 'orca/testing'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import * as worker from './worker.ts'
 import { createGithubBridge } from './src/bridge.ts'
-import type { BotRuntime, GithubStatus } from './src/bridge.ts'
+import type { BotRuntime, GithubStatus, PluginUpdateExit } from './src/bridge.ts'
 import { botStatePath, defaultStatePath, readState, statePath, updateState } from './src/core/store.ts'
 import { initialState, adoptWorktreeOrder, transition } from './src/core/state-machine.ts'
 import type { FactoryEvent } from './src/core/state-machine.ts'
 import { defaultConfig } from './src/core/effort-router.ts'
-import { demoState } from './src/demo.ts'
+import { demoState } from './test/fixtures/board.ts'
 
+const version = JSON.parse(readFileSync(new URL('./orca-plugin.json', import.meta.url), 'utf8')).version
+const updateKey = 'jdbsh-ai.relaypod'
+const updateHash = 'f'.repeat(64)
 const cliPath = fileURLToPath(new URL('./src/cli/factory-ctl.mjs', import.meta.url))
 const cliArgument = /^[\w./-]+$/.test(cliPath) ? cliPath : "'" + cliPath.replaceAll("'", "'\\''") + "'"
 const models = [{ agent: 'test', model: 'neon', label: 'Neon', efforts: ['low', 'medium', 'xhigh'] }]
@@ -155,6 +158,8 @@ async function setup(
   }, undefined, async () => [])
   const bootstrap = {
     calls: [] as string[][],
+    update: { exit: 1 } as PluginUpdateExit,
+    applied: [] as string[],
     hooks: [] as {
       automationName: string
       automationId: string
@@ -166,6 +171,11 @@ async function setup(
   }
   async function queryCli(args: string[]) {
     bootstrap.calls.push(args)
+    if (args[0] === 'plugin') {
+      assert.deepEqual(args, ['plugin', 'list', '--json'])
+      return { result: { plugins: [{ pluginKey: updateKey, version, isDev: false,
+        source: { kind: 'git', contentHash: updateHash, url: 'https://github.com/jdbsh-AI/Orca-Relaypod' } }] } }
+    }
     if (args[0] === 'bot' && args[1] === 'item') return { ok: true,
       result: { botId: args[4], items: runtime.items.map(i => ({ ...i, question: i.nativeQuestion })) } }
     if (args[1] === 'worker-show') return { result: { worker: {
@@ -235,6 +245,14 @@ async function setup(
               return [Date.now()]
             },
             queryCli,
+            updates: {
+              root: join(dir, 'plugins', updateKey, updateHash),
+              request: async () => Response.json({ tag_name: 'v999.0.0' }),
+              update: async key => {
+                bootstrap.applied.push(key)
+                return bootstrap.update
+              }
+            },
             loadBotHomeSession: async () => navigation.home,
             inspectWorkerHandle: async (id) => {
               navigation.inspected.push(id)
@@ -282,7 +300,6 @@ async function setup(
       anomalies: { orderId: string; kind: string }[]
       concurrency: { runningWorkers: number; active: number; limit: number; available: number }
       locale: string
-      demo: boolean
       revision: number
       stateFile: string
       agents: unknown[]
@@ -410,7 +427,6 @@ test('config validates settings and directory, keeps state shared and refuses lo
   fixture(async ({ request, snapshot, file, dir }) => {
     const changes = {
       revision: 0,
-      demo: false,
       config: {
         maxReviewRounds: 4,
         mode: 'auto',
@@ -423,48 +439,52 @@ test('config validates settings and directory, keeps state shared and refuses lo
     const config = (await snapshot()).config
     assert.equal(config.roles.reviewer.effortMap.hard, 'medium')
     assert.equal(config.mode, 'auto')
-    await assert.rejects(request('order.create', { revision: 0, demo: false, title: 'stale' }))
-    await request('order.create', { revision: 1, demo: false, title: '工作项', tags: ['billing'] })
+    await assert.rejects(request('order.create', { revision: 0, title: 'stale' }))
+    await request('order.create', { revision: 1, title: '工作项', tags: ['billing'] })
     assert.equal(readState(file).orders[0].highRisk, true)
     await assert.rejects(
-      request('order.resolve', { revision: 2, demo: false, id: 'missing', action: 'approve' })
+      request('order.resolve', { revision: 2, id: 'missing', action: 'approve' })
     )
     const other = join(dir, 'other.json')
     await request('config.save', { ...changes, revision: 2, stateFile: other })
     assert.equal(readState(other).orders.length, 0)
     await assert.rejects(
-      request('order.create', { demo: false, sourceFile: file, revision: 1, title: 'wrong file' })
+      request('order.create', { sourceFile: file, revision: 1, title: 'wrong file' })
     )
     assert.equal(readState(file).orders.length, 1)
   }))
 
-test('demo decisions and demo orders stay in memory, no live workspace or webhook actions', () =>
+test('retired handlers are absent and an outdated frame cannot write to a live ledger', () =>
   fixture(async ({ request, snapshot, file }) => {
-    await request('demo.load')
-    const state = await snapshot()
-    assert.equal(state.stats.needsYou, 3)
-    const question = state.orders.find(o => o.nativeQuestion)?.nativeQuestion
-    assert.ok(question?.decisions[0].multi && question.decisions[0].replies[0].recommended)
-    await assert.rejects(request('order.openWorkspace', { workspaceId: 'w1' }))
-    await assert.rejects(request('webhook.test'))
-    await request('order.resolve', { demo: true, revision: state.revision, id: '5017', action: 'approve' })
-    assert.equal((await snapshot()).stats.needsYou, 2)
-    await request('order.create', { demo: true, revision: state.revision + 1, title: 'demo' })
-    await request('order.resolve', {
-      demo: true,
-      revision: state.revision + 2,
-      id: '5018',
-      action: 'rework',
-      note: '补充证据'
-    })
-    assert.equal((await snapshot()).stats.needsYou, 1)
-    await request('demo.load')
-    await request('order.resolve', { demo: true, revision: state.revision, id: '5017', action: 'cancel' })
-    assert.equal((await snapshot()).stats.needsYou, 2)
-    await request('demo.clear')
-    assert.equal((await snapshot()).demo, false)
-    await assert.rejects(request('order.create', { demo: true, revision: 0, title: 'stale demo' }))
+    for (const name of ['demo.enter', 'demo.exit', 'demo.load', 'demo.clear'])
+      await assert.rejects(request(name))
+    assert.ok(!('demo' in await snapshot()))
+    await assert.rejects(request('order.create', { demo: true, revision: 0, title: 'stale' }))
     assert.equal(existsSync(file), false)
+  }))
+
+test('update RPCs are separate from the board and reject target overrides', () =>
+  fixture(async ({ request, bootstrap }) => {
+    const board = await request('snapshot', { view: 'map' }) as { etag: string }
+    assert.equal(bootstrap.calls.some(args => args[0] === 'plugin'), false)
+    await assert.rejects(request('update.check', { force: 'yes' }))
+    const reply = await request('update.check') as { currentVersion: string; available: boolean }
+    assertJson(reply)
+    assert.equal(reply.currentVersion, version)
+    assert.ok(reply.available)
+    await assert.rejects(request('update.apply', { pluginKey: 'other.notes' }))
+    assert.deepEqual(bootstrap.applied, [])
+    const approveCommand = 'orca plugin update ' + updateKey + ' --approve ap1-' + 'b'.repeat(43)
+    bootstrap.update = { exit: 3, error: { data: { approveCommand } } }
+    assert.deepEqual(await request('update.apply'), { ok: false, status: 'approval_required', approveCommand })
+    bootstrap.update = { exit: 1, error: { code: 'git_auth_failed' } }
+    assert.deepEqual(await request('update.apply'), { ok: false, status: 'git_auth_failed',
+      releaseUrl: 'https://github.com/jdbsh-AI/Orca-Relaypod/releases/tag/v999.0.0' })
+    bootstrap.update = { exit: 0 }
+    assert.deepEqual(await request('update.apply'), { ok: true, status: 'updated', version: '999.0.0' })
+    assert.deepEqual(bootstrap.applied, [updateKey, updateKey, updateKey])
+    assert.deepEqual(await request('snapshot', { view: 'map', ifNoneMatch: board.etag }),
+      { unchanged: true, etag: board.etag })
   }))
 
 test('workspace navigation checks membership', () =>
@@ -574,8 +594,8 @@ test('focus follows an attached Bot once, preserving manual choices, unbound Bot
     const change = (workspaceId: string) =>
       session.emit('workspace.changed', { context: workspaceContext(workspaceId) })
     const attach = async (botId: string) => {
-      const { demo, revision, stateFile } = await snapshot()
-      await request('bot.attach', { demo, revision, sourceFile: stateFile, botId, mode: 'workflow' })
+      const { revision, stateFile } = await snapshot()
+      await request('bot.attach', { revision, sourceFile: stateFile, botId, mode: 'workflow' })
     }
     directory.push({ id: 'bot-c', name: '规划', agent: 'codex', purpose: 'private' })
     const b = botSpace(dir, 'bot-b')
@@ -583,7 +603,7 @@ test('focus follows an attached Bot once, preserving manual choices, unbound Bot
     const tree = { ...b, id: 'tree', kind: 'worktree' }
     host.respond('workspace.list', { workspaces: [b, c, tree], truncated: false })
     await attach('bot-b')
-    await request('order.create', { demo: false, revision: 1, title: 'B only' })
+    await request('order.create', { revision: 1, title: 'B only' })
     const before = await snapshot()
     const contents = readFileSync(before.stateFile, 'utf8')
     await attach('bot-a')
@@ -606,7 +626,6 @@ test('focus follows an attached Bot once, preserving manual choices, unbound Bot
     assert.ok(session.posts.slice(posts).some((p) => p.event === 'factory.updated'))
     await assert.rejects(
       request('webhook.test', {
-        demo: false,
         revision: followed.revision,
         sourceFile: a.stateFile,
         intent: 'wake'
@@ -615,7 +634,6 @@ test('focus follows an attached Bot once, preserving manual choices, unbound Bot
     )
 
     await request('config.save', {
-      demo: false,
       revision: followed.revision,
       sourceFile: followed.stateFile,
       stateFile: a.stateFile
@@ -642,18 +660,15 @@ test('focus follows an attached Bot once, preserving manual choices, unbound Bot
     assert.equal(host.callsOf('settings.set').length, writes)
     await change(b.id)
     assert.equal((await snapshot()).stateFile, before.stateFile)
-    await request('demo.load')
     await change(c.id)
-    assert.equal((await snapshot()).focusedBot, null)
-    await request('demo.clear')
     assert.equal((await snapshot()).focusedBot?.id, 'bot-c')
   }))
 
 test('a late focus lookup cannot pull the board back or wake from a stale Map', () =>
   fixture(async ({ snapshot, request, session, host, dir, calls }) => {
     const b = botSpace(dir, 'bot-b')
-    await request('bot.attach', { demo: false, revision: 0, botId: 'bot-b', mode: 'workflow' })
-    await request('bot.attach', { demo: false, revision: 1, botId: 'bot-a', mode: 'workflow' })
+    await request('bot.attach', { revision: 0, botId: 'bot-b', mode: 'workflow' })
+    await request('bot.attach', { revision: 1, botId: 'bot-a', mode: 'workflow' })
     await request('webhook.save', { url: 'https://example.org/a' })
     const a = await snapshot()
     host.respond('workspace.list', async () => {
@@ -665,7 +680,6 @@ test('a late focus lookup cannot pull the board back or wake from a stale Map', 
     await Promise.all([slow, leave])
     assert.equal((await snapshot()).stateFile, a.stateFile)
     const wake = {
-      demo: false,
       revision: a.revision,
       sourceFile: a.stateFile,
       intent: 'wake',
@@ -694,7 +708,7 @@ test('initial focus requires a unique local identity and matching, readable save
       directory.push({ ...directory[1] })
       assert.equal((await snapshot()).focusedBot, null)
       directory.pop()
-      await request('bot.attach', { demo: false, revision: 0, botId: 'bot-a', mode: 'observe' })
+      await request('bot.attach', { revision: 0, botId: 'bot-a', mode: 'observe' })
       const a = await snapshot()
       assert.notEqual(a.stateFile, file)
       for (const data of [readFileSync(a.stateFile, 'utf8'), '{']) {
@@ -716,8 +730,8 @@ test('failed focus persistence keeps the original board and settings', () =>
   fixture(async ({ request, session, snapshot, dir, host }) => {
     const b = botSpace(dir, 'bot-b')
     host.respond('workspace.list', { workspaces: [b], truncated: false })
-    await request('bot.attach', { demo: false, revision: 0, botId: 'bot-b', mode: 'observe' })
-    await request('bot.attach', { demo: false, revision: 1, botId: 'bot-a', mode: 'observe' })
+    await request('bot.attach', { revision: 0, botId: 'bot-b', mode: 'observe' })
+    await request('bot.attach', { revision: 1, botId: 'bot-a', mode: 'observe' })
     const a = await snapshot()
     host.respond('settings.set', () => {
       throw Error('offline')
@@ -736,7 +750,7 @@ test('Bot attach uses the directory identity, preserves Bot files and switches i
     for (const name of ['SOUL.md', 'MEMORY.md']) writeFileSync(join(root, name), 'keep')
     const context = async () => {
       const s = await snapshot()
-      return { revision: s.revision, demo: s.demo, sourceFile: s.stateFile }
+      return { revision: s.revision, sourceFile: s.stateFile }
     }
     const attach = async (botId: string, mode = 'observe') =>
       request('bot.attach', { ...(await context()), botId, mode, name: 'forged' })
@@ -777,16 +791,12 @@ test('Bot attach uses the directory identity, preserves Bot files and switches i
     assert.equal((await snapshot()).stateFile, a.stateFile)
     assert.deepEqual(readdirSync(root).sort(), ['MEMORY.md', 'SOUL.md', 'bot.json'])
     for (const name of ['SOUL.md', 'MEMORY.md']) assert.equal(readFileSync(join(root, name), 'utf8'), 'keep')
-    await request('demo.load')
-    await assert.rejects(attach('bot-a'))
-    await assert.rejects(request('worktree.adopt', { ...(await context()), workspaceId: 'w1' }))
     assert.deepEqual(calls, [])
   }))
 
-test('panel RPC answers are strict JSON for persisted Bot orders and in-memory demos', () =>
+test('panel RPC answers are strict JSON for persisted Bot orders', () =>
   fixture(async ({ request, snapshot }) => {
     const attachment = await request('bot.attach', {
-      demo: false,
       revision: 0,
       botId: 'bot-a',
       mode: 'workflow',
@@ -821,8 +831,6 @@ test('panel RPC answers are strict JSON for persisted Bot orders and in-memory d
     assert.equal(data.orders[1].worktree?.branch, 'main')
     assert.equal(data.orders[2].lastReview?.summary, '验收通过')
     assert.equal(data.orders[2].worktree?.branch, 'fix/old')
-    await request('demo.load')
-    assertJson(await snapshot(), 'demo')
   }))
 
 test('RPC normalization removes invalid nested values without mutating the Bot cache', () =>
@@ -856,7 +864,6 @@ test('reattaching an unchanged Bot preserves revision, switching mode or chat ad
     async function attach(mode: string, chatId?: string | null) {
       const { revision, stateFile } = await snapshot()
       await request('bot.attach', {
-        demo: false,
         revision,
         sourceFile: stateFile,
         botId: 'bot-a',
@@ -876,7 +883,7 @@ test('reattaching an unchanged Bot preserves revision, switching mode or chat ad
 
 test('worktree adoption rechecks the live workspace, rejects duplicates and keeps host metadata', () =>
   fixture(async ({ request, snapshot, host }) => {
-    const input = { revision: 0, demo: false, workspaceId: 'w1', branch: 'forged' }
+    const input = { revision: 0, workspaceId: 'w1', branch: 'forged' }
     assert.equal((await snapshot()).workspaces[0].managed, false)
     await assert.rejects(request('worktree.adopt', { ...input, workspaceId: 'missing' }))
     await request('worktree.adopt', input)
@@ -938,7 +945,7 @@ test('CLI worktree paths resolve to the live host identity for navigation, adopt
       assert.equal(data.orders[0].worktreeStillAlive, true)
       assert.equal(data.orders[0].worktree?.workspaceId, workspaceId)
       assert.equal(readState(file).orders[0].worktreeId, cli)
-      await assert.rejects(request('worktree.adopt', { demo: false, revision: 2, workspaceId }), /纳管/)
+      await assert.rejects(request('worktree.adopt', { revision: 2, workspaceId }), /纳管/)
       for (const id of [cli, '/repo', workspaceId]) await request('order.openWorkspace', { workspaceId: id })
       assert.deepEqual(host.callsOf('workspace.open'), Array(3).fill({ workspaceId }))
       const s = readState(file)
@@ -976,7 +983,6 @@ test('live work uses the directory name, excludes recorded dispatches and never 
     assert.equal((await snapshot()).liveBotWork, null)
     assert.deepEqual(runtimeCalls, [])
     const { stateFile } = (await request('bot.attach', {
-      demo: false,
       revision: 0,
       botId: 'bot-a',
       mode: 'observe',
@@ -1029,12 +1035,10 @@ test('live work uses the directory name, excludes recorded dispatches and never 
     directory.shift()
     await request('bots', { refresh: true })
     assert.deepEqual((await snapshot()).liveBotWork, { items: [], workers: [], stale: true })
-    await request('demo.load')
-    assert.equal((await snapshot()).liveBotWork, null)
     assert.equal(runtimeCalls.length, 1)
   }))
 
-test('fixed depths persist through the worker and demo offers five roles without real targets', () =>
+test('fixed depths persist through the worker with five role slots', () =>
   fixture(async ({ request, snapshot, file }) => {
     const roles = Object.fromEntries(
       ['scheduler', 'planner', 'acceptance'].map((role) => [
@@ -1046,26 +1050,19 @@ test('fixed depths persist through the worker and demo offers five roles without
         }
       ])
     )
-    await request('config.save', { demo: false, revision: 0, config: { roles } })
+    await request('config.save', { revision: 0, config: { roles } })
     const saved = readState(file).config.roles
     for (const role of ['scheduler', 'planner', 'acceptance'] as const)
       assert.deepEqual(saved[role].effortMap, roles[role].effortMap)
-    await request('demo.load')
     const data = await snapshot()
     assertJson(data.roleThreads)
     assert.equal(Object.keys(data.roleThreads).length, 5)
-    for (const threads of Object.values(data.roleThreads)) {
-      assert.ok(threads.length)
-      assert.ok(threads.every((t) => !t.terminalId && !t.botChatId && !t.dispatchId))
-    }
-    await assert.rejects(request('worker.focus', { terminalId: 't1' }), /演示/)
   }))
 
 test('manual adoption stays in Loop without inventing a running developer or scheduler', () =>
   fixture(async ({ request, snapshot, host }) => {
     host.respond('agents.list', { agents: [] })
     const { stateFile } = (await request('bot.attach', {
-      demo: false,
       revision: 0,
       botId: 'bot-a',
       mode: 'observe'
@@ -1085,7 +1082,6 @@ test('manual adoption stays in Loop without inventing a running developer or sch
 test('role threads join active orders, live dispatches and terminal sessions once', () =>
   fixture(async ({ request, snapshot, runtime, host }) => {
     const { stateFile } = (await request('bot.attach', {
-      demo: false,
       revision: 0,
       botId: 'bot-a',
       mode: 'observe'
@@ -1199,7 +1195,7 @@ test('focus confirms the terminal first, then CLI navigation, then a real worksp
 
 test('only the bound local Bot home is switched, with a folder fallback', () =>
   fixture(async ({ dir, request, host, navigation, snapshot }) => {
-    await request('bot.attach', { demo: false, revision: 0, botId: 'bot-a', mode: 'observe' })
+    await request('bot.attach', { revision: 0, botId: 'bot-a', mode: 'observe' })
     const folder = join(dir, '.orca', 'bots', 'verified')
     mkdirSync(folder, { recursive: true })
     writeFileSync(join(folder, 'bot.json'), JSON.stringify({ id: 'bot-a' }))
@@ -1268,7 +1264,7 @@ test('GitHub saves create, edit and disable only the current Bot managed automat
       { bot: { botId: 'bot-b' }, id: 'other', name, enabled: true },
       { bot: { botId: 'bot-a' }, id: 'personal', name: '个人提醒', enabled: true }
     )
-    await request('bot.attach', { demo: false, revision: 0, botId: 'bot-a', mode: 'workflow' })
+    await request('bot.attach', { revision: 0, botId: 'bot-a', mode: 'workflow' })
     const { stateFile, revision, githubStatus } = await snapshot()
     assert.deepEqual(githubStatus, {
       connected: true,
@@ -1279,7 +1275,7 @@ test('GitHub saves create, edit and disable only the current Bot managed automat
       repoCandidates: []
     })
     assert.equal(github.writes.length, 0)
-    const context = { demo: false, revision, sourceFile: stateFile }
+    const context = { revision, sourceFile: stateFile }
     const posts = session.posts.length
     const created = await request('github.save', {
       ...context,
@@ -1364,9 +1360,9 @@ test('GitHub saves create, edit and disable only the current Bot managed automat
     assert.equal(github.writes.length, 3)
   }))
 
-test('GitHub save rejects invalid, disconnected, stale, read-only and demo requests without writes', () =>
+test('GitHub save rejects invalid, disconnected, stale, and read-only requests without writes', () =>
   fixture(async ({ request, snapshot, github }) => {
-    const input = { demo: false, revision: 0, ...intake }
+    const input = { revision: 0, ...intake }
     assert.equal((await snapshot()).githubStatus, null)
     await assert.rejects(request('github.save', input), /接入 Bot/)
     await request('bot.attach', { ...input, botId: 'bot-a', mode: 'observe' })
@@ -1389,19 +1385,13 @@ test('GitHub save rejects invalid, disconnected, stale, read-only and demo reque
     assert.equal(readState(stateFile).revision, input.revision)
     assert.equal(readState(stateFile).config.githubIntake, undefined)
     assert.equal(existsSync(stateFile + '.lock'), false)
-    const probes = github.probes
-    await request('demo.load')
-    assert.deepEqual((await snapshot()).githubStatus?.accounts, ['demo'])
-    await assert.rejects(request('github.save', { ...input, demo: true }), /演示/)
-    assert.equal(github.probes, probes)
     assert.equal(github.writes.length, 1)
   }))
 
 test('scheduler is the Bot chat only and live model fallback respects the final Agent', () =>
   fixture(async ({ request, snapshot, runtime, host }) => {
-    await request('bot.attach', { demo: false, revision: 0, botId: 'bot-a', mode: 'workflow' })
+    await request('bot.attach', { revision: 0, botId: 'bot-a', mode: 'workflow' })
     await request('config.save', {
-      demo: false,
       revision: 1,
       config: {
         roles: { scheduler: { agent: 'test', model: 'neon' }, developer: { agent: 'test', model: 'neon' } }
@@ -1477,7 +1467,7 @@ test('scheduler is the Bot chat only and live model fallback respects the final 
 
 test('linked native cards count once and only the first answer resolves a pending SHA', () =>
   fixture(async ({ request, snapshot, runtime }) => {
-    await request('bot.attach', { demo: false, revision: 0, botId: 'bot-a', mode: 'workflow' })
+    await request('bot.attach', { revision: 0, botId: 'bot-a', mode: 'workflow' })
     runtime.items.push({ number: 38, title: '同一决策', status: 'needs_you', dispatchIds: [] })
     const { revision, stateFile } = await snapshot()
     const meta = { id: 'risk', at: '2026-12-30T01:00:00Z' }
@@ -1498,7 +1488,7 @@ test('linked native cards count once and only the first answer resolves a pendin
     assert.equal(card.options[0].recommended, true)
     assert.equal(before.stats.needsYou, 1)
     assert.deepEqual(before.liveBotWork?.items, [])
-    const guard = { id: 'risk', revision: before.revision, demo: false, sourceFile: stateFile }
+    const guard = { id: 'risk', revision: before.revision, sourceFile: stateFile }
     await request('order.resolve', { ...guard, action: 'rework', note: '补齐回归用例' })
     await assert.rejects(request('order.resolve', { ...guard, action: 'approve' }), /revision/)
     const after = await snapshot()
@@ -1614,16 +1604,13 @@ for (const preset of ['semi-auto', 'auto'] as const) {
   )
 }
 
-test('bootstrap refuses unsafe or unverified targets and demo writes before changing state', () =>
+test('bootstrap refuses unsafe or unverified targets before changing state', () =>
   fixture(async ({ dir, request, bootstrap, directory }) => {
     const input = { botId: 'bot-a', preset: 'auto' }
     const { path } = botSpace(dir, input.botId)
     await assert.rejects(request('bot.bootstrap', { ...input, botId: '../escape' }))
     await assert.rejects(request('bot.bootstrap.status', { botId: '../escape' }))
     await assert.rejects(request('bot.bootstrap', { ...input, preset: 'manual' }))
-    await request('demo.load')
-    await assert.rejects(request('bot.bootstrap', input), /演示/)
-    await request('demo.clear')
     Object.assign(directory[0], { server: '--remote' })
     const status = await request('bot.bootstrap.status', { botId: 'bot-a' })
     assert.equal((status as unknown as BotBootstrap).isLocal, false)
@@ -1671,9 +1658,9 @@ test('bootstrap targets the selected ledger revision and preserves work on a pre
   fixture(async ({ dir, request, snapshot }) => {
     botSpace(dir, 'bot-a')
     botSpace(dir, 'bot-b')
-    await request('bot.attach', { botId: 'bot-b', mode: 'workflow', revision: 0, demo: false })
-    await request('order.create', { title: 'keep me', revision: 1, demo: false })
-    await request('bot.attach', { botId: 'bot-a', mode: 'observe', revision: 2, demo: false })
+    await request('bot.attach', { botId: 'bot-b', mode: 'workflow', revision: 0 })
+    await request('order.create', { title: 'keep me', revision: 1 })
+    await request('bot.attach', { botId: 'bot-a', mode: 'observe', revision: 2 })
     const source = await snapshot()
     const status = (await request('bot.bootstrap.status', {
       botId: 'bot-b',
@@ -1686,7 +1673,6 @@ test('bootstrap targets the selected ledger revision and preserves work on a pre
     assert.equal(source.revision, 1)
     const input = {
       revision: source.revision,
-      demo: false,
       sourceFile: source.stateFile,
       botId: 'bot-b',
       preset: 'auto'
@@ -1760,9 +1746,9 @@ test('snapshots repair missed events, prioritize the latest active Bot and keep 
     const c = botSpace(dir, 'bot-c')
     const tree = { ...a, id: 'tree', kind: 'worktree', active: true }
     directory.push({ id: 'bot-c', name: '未接入', agent: 'codex', purpose: '' })
-    await request('bot.attach', { demo: false, revision: 0, botId: 'bot-a', mode: 'workflow' })
+    await request('bot.attach', { revision: 0, botId: 'bot-a', mode: 'workflow' })
     await request('webhook.save', { url: 'https://example.org/a' })
-    await request('bot.attach', { demo: false, revision: 1, botId: 'bot-b', mode: 'observe' })
+    await request('bot.attach', { revision: 1, botId: 'bot-b', mode: 'observe' })
     const recent = {
       ...a,
       active: true,
@@ -1782,7 +1768,6 @@ test('snapshots repair missed events, prioritize the latest active Bot and keep 
     assert.equal(first.config.attachedBot?.mode, 'workflow')
     listSpaces([a, b, { ...c, active: true }, tree])
     const stale = {
-      demo: false,
       revision: first.revision,
       sourceFile: first.stateFile,
       focusRevision: first.focusRevision
@@ -1818,7 +1803,6 @@ test('snapshots repair missed events, prioritize the latest active Bot and keep 
     const guide = await snapshot()
     assert.equal(guide.focusedBot?.id, 'bot-c')
     await request('bot.bootstrap', {
-      demo: false,
       revision: guide.revision,
       sourceFile: guide.stateFile,
       focusRevision: guide.focusRevision,
@@ -1925,7 +1909,6 @@ test('remote folders require a unique name and expose scoped choices without aut
     assert.match(JSON.stringify(await request('bots')), /Remote Host/)
     await assert.rejects(
       request('bot.attach', {
-        demo: false,
         revision: 0,
         botId: remote.id,
         mode: 'observe',
@@ -1977,8 +1960,8 @@ test('startup restores an active Bot before the first panel request', async () =
 test('leaving during a pending settings write does not commit the superseded Bot', () =>
   fixture(async ({ request, session, snapshot, host, dir }) => {
     const b = botSpace(dir, 'bot-b')
-    await request('bot.attach', { demo: false, revision: 0, botId: 'bot-b', mode: 'observe' })
-    await request('bot.attach', { demo: false, revision: 1, botId: 'bot-a', mode: 'observe' })
+    await request('bot.attach', { revision: 0, botId: 'bot-b', mode: 'observe' })
+    await request('bot.attach', { revision: 1, botId: 'bot-a', mode: 'observe' })
     const a = await snapshot()
     host.respond('workspace.list', { workspaces: [b], truncated: false })
     let enter!: () => void
@@ -2017,7 +2000,6 @@ test('unchanged readContext cannot undo a newer event during snapshots or attach
     assert.equal(guide.focusRevision, before.focusRevision + 1)
     assert.equal((await snapshot()).focusRevision, guide.focusRevision)
     await request('bot.attach', {
-      demo: false,
       revision: guide.revision,
       sourceFile: guide.stateFile,
       focusRevision: guide.focusRevision,
@@ -2041,8 +2023,8 @@ test('stale active Bots cannot pull an event-selected worktree or another Bot ba
       active: true,
       status: { state: 'active', terminalCount: 1, unread: false, lastActivityAt: 999 }
     }
-    await request('bot.attach', { demo: false, revision: 0, botId: 'bot-a', mode: 'observe' })
-    await request('bot.attach', { demo: false, revision: 1, botId: 'bot-b', mode: 'observe' })
+    await request('bot.attach', { revision: 0, botId: 'bot-a', mode: 'observe' })
+    await request('bot.attach', { revision: 1, botId: 'bot-b', mode: 'observe' })
     const bound = await snapshot()
     const writes = host.callsOf('settings.set').length
     listSpaces([old, { ...b, active: true }, tree])
@@ -2115,16 +2097,16 @@ test('only built-in decision fields are translated, including reordered options'
   assert.deepEqual(card, copy)
 })
 
-test('the frame language updates the status bar immediately, persists and localizes live demo data', () =>
+test('the frame language updates the status bar immediately, persists and localizes the board', () =>
   fixture(async ({ host, request, snapshot }) => {
     const bar = () => host.callsOf('statusBar.update').at(-1) as { text: string; tooltip: string }
     assert.match(bar().tooltip, /打开/)
-    for (const [tag, lang, title, summary, question, status, tooltip] of [
-      ['en-US', 'en', 'Keep editor drafts', 'Drafts are still lost', 'Paused after', 'Running', 'Open'],
-      ['ja_JP', 'ja', '下書きを保持', '下書きが消えます', '次の対応', '稼働中', '開く'],
-      ['zh-TW', 'zh', '跨分支保留', '仍会丢失草稿', '下一步如何处理', '运转中', '打开']
+    for (const [tag, lang, status, tooltip] of [
+      ['en-US', 'en', 'Running', 'Open'],
+      ['ja_JP', 'ja', '稼働中', '開く'],
+      ['zh-TW', 'zh', '运转中', '打开']
     ]) {
-      await request('demo.load', { locale: tag })
+      await request('snapshot', { locale: tag })
       const data = await snapshot()
       assertJson(data)
       assert.equal(data.locale, lang)
@@ -2132,23 +2114,10 @@ test('the frame language updates the status bar immediately, persists and locali
       assert.equal(host.data().storage.uiLocale, lang)
       assert.ok(bar().text.includes(status))
       assert.ok(bar().tooltip.includes(tooltip))
-      const order = data.orders.find(o => o.id === '5017')!
-      assert.ok(order.title.includes(title))
-      assert.ok(order.lastReview?.summary.includes(summary))
-      assert.ok(order.needsYouCard?.question.includes(question))
     }
-    const { revision } = await snapshot()
-    await request('order.resolve', { demo: true, revision, id: '5017', action: 'rework', note: '原文 <img>' })
-    await request('snapshot', { locale: 'ja' })
-    const changed = await snapshot()
-    assert.equal(changed.stats.needsYou, 2)
-    assert.equal(changed.orders.find(o => o.id === '5017')?.lastAction?.summary, '原文 <img>')
-    assert.ok(changed.orders.find(o => o.id === '5018')?.needsYouCard?.question.includes('承認'))
     await request('models', { locale: 'fr-FR' })
     assert.match(bar().tooltip, /Open/)
     assert.equal(host.data().storage.uiLocale, 'en')
-    await assert.rejects(request('worker.focus', { locale: 'ja' }), /デモ/)
-    await assert.rejects(request('worker.focus', { locale: 123 }), /Demo/)
     assert.equal((await snapshot()).locale, 'en')
   }))
 
@@ -2184,7 +2153,7 @@ test('steering rechecks the bound live Worker, strips controls and returns only 
   fixture(async ({ request, runtime, bootstrap, directory }) => {
     const input = { dispatchId: 'ctx_run', message: 'check\nlogs\u0000 $(echo test)' }
     await assert.rejects(request('worker.steer', input))
-    await request('bot.attach', { demo: false, revision: 0, botId: 'bot-a', mode: 'workflow' })
+    await request('bot.attach', { revision: 0, botId: 'bot-a', mode: 'workflow' })
     runtime.workers.push({ id: 'job', agent: null, title: 'Build', state: 'running',
       workspace: null, dispatchId: 'ctx_run' })
     const sends = () => bootstrap.calls.filter(a => a[1] === 'send')
@@ -2208,14 +2177,12 @@ test('steering rechecks the bound live Worker, strips controls and returns only 
       'Relaypod Steer', '--body', 'check logs $(echo test)', '--json']])
     directory.shift()
     await assert.rejects(request('worker.steer', input))
-    await request('demo.load')
-    await assert.rejects(request('worker.steer', input))
     assert.equal(sends().length, 1)
   }))
 
-test('reconcile revalidates inventories and revision, keeps audit evidence and never writes in demo', () =>
+test('reconcile revalidates inventories and revision, keeps audit evidence', () =>
   fixture(async ({ request, snapshot, runtime, host }) => {
-    await request('bot.attach', { demo: false, revision: 0, botId: 'bot-a', mode: 'workflow' })
+    await request('bot.attach', { revision: 0, botId: 'bot-a', mode: 'workflow' })
     const { stateFile } = await snapshot()
     const meta = { id: 'one', at: '2026-12-30' }
     updateState(stateFile, 1, s => transition(s, { ...meta, type: 'add', title: 'Track' }))
@@ -2244,7 +2211,7 @@ test('reconcile revalidates inventories and revision, keeps audit evidence and n
     assert.deepEqual(paused.anomalies, [])
     assert.equal(paused.orders[0].needsYouCard?.options.length, 2)
     await assert.rejects(request('order.reconcile', input))
-    await request('order.resolve', { id: 'one', demo: false, revision: 4, action: 'approve' })
+    await request('order.resolve', { id: 'one', revision: 4, action: 'approve' })
     const reset = { ...input, expectedRevision: 5, action: 'planned', kind: 'missing_worktree' }
     await request('order.reconcile', reset)
     const order = readState(stateFile).orders[0]
@@ -2253,13 +2220,11 @@ test('reconcile revalidates inventories and revision, keeps audit evidence and n
     assert.equal(order.dispatchId, undefined)
     assert.equal(order.history.at(-1)?.worktreeId, '/missing')
     assert.equal(order.history.at(-1)?.role, 'owner')
-    await request('demo.load')
-    await assert.rejects(request('order.reconcile', reset))
   }))
 
 test('configuration RPC accepts bounded integers only, including zero retries', () =>
   fixture(async ({ request, snapshot }) => {
-    const guard = { revision: 0, demo: false }
+    const guard = { revision: 0 }
     const invalid: JsonValue[] = [{ maxConcurrency: 7 }, { maxConcurrency: 0 }, { maxConcurrency: '3' },
       { maxAutoRetries: null }, { maxAutoRetries: -1 }, { maxAutoRetries: 4 }, { maxAutoRetries: 1.1 }]
     for (const config of invalid) await assert.rejects(request('config.save', { ...guard, config }))
@@ -2269,7 +2234,7 @@ test('configuration RPC accepts bounded integers only, including zero retries', 
     assert.deepEqual(view.concurrency, { runningWorkers: 1, limit: 6, active: 0, available: 6 })
   }))
 
-test('local questions use the Bot key, share status counts and refuse observe, demo and stale answers', () =>
+test('local questions use the Bot key, share status counts and refuse observe and stale answers', () =>
   fixture(async ({ request, snapshot, runtime, calls, host, runtimeCalls, bootstrap }) => {
     const botId = 'bot-a'
     const question = {
@@ -2281,9 +2246,9 @@ test('local questions use the Bot key, share status counts and refuse observe, d
     const answers = [{ choices: [], text: 'Owner reply' }]
     for (const mode of ['workflow', 'observe']) {
       const before = await snapshot()
-      await request('bot.attach', { botId, mode, demo: false, revision: before.revision })
+      await request('bot.attach', { botId, mode, revision: before.revision })
       const view = await snapshot()
-      const input = { demo: false, revision: view.revision, sourceFile: view.stateFile, botId,
+      const input = { revision: view.revision, sourceFile: view.stateFile, botId,
         focusRevision: view.focusRevision, itemNumber: 37, questionEventId: 'e37', answers }
       assert.equal(view.stats.needsYou, 1)
       assert.match((host.callsOf('statusBar.update').at(-1) as { text: string }).text, /1 待确认/)
@@ -2303,18 +2268,12 @@ test('local questions use the Bot key, share status counts and refuse observe, d
       assert.deepEqual(await request('item.answer', input), { sent: true })
       assert.equal(runtimeCalls.length, beforeAnswer)
     }
-    const previous = [bootstrap.calls.length, runtimeCalls.length, calls.length]
-    await request('snapshot', { demoMode: true, refreshItems: true })
-    await request('bots', { refresh: true })
-    await request('models', { refresh: true })
-    await assert.rejects(request('item.answer', { demoMode: true }))
-    assert.deepEqual([bootstrap.calls.length, runtimeCalls.length, calls.length], previous)
     assert.deepEqual(calls.filter(c => c === 'answer'), ['answer'])
   }))
 
 test('slow local inventory finishes after the initial snapshot and requests a fresh frame', () =>
   fixture(async ({ request, runtime, snapshot, timing, session }) => {
-    await request('bot.attach', { demo: false, revision: 0, botId: 'bot-a', mode: 'observe' })
+    await request('bot.attach', { revision: 0, botId: 'bot-a', mode: 'observe' })
     let resume!: () => void
     timing.wait = new Promise<void>(resolve => { resume = resolve })
     const timeout = setTimeout(resume, 2000)
@@ -2337,7 +2296,7 @@ test('slow local inventory finishes after the initial snapshot and requests a fr
 test('Map counts live worker threads independently of reservations, Item projection and owner closure', () =>
   fixture(async ({ request, snapshot, runtime, host, bootstrap }) => {
     host.respond('agents.list', { agents: [] })
-    await request('bot.attach', { demo: false, revision: 0, botId: 'bot-a', mode: 'workflow' })
+    await request('bot.attach', { revision: 0, botId: 'bot-a', mode: 'workflow' })
     const { stateFile } = await snapshot()
     let revision = 1
     for (const id of ['old1', 'old2']) {
@@ -2370,13 +2329,13 @@ test('Map counts live worker threads independently of reservations, Item project
     assert.deepEqual(readState(stateFile).orders.map(o => o.stage), ['merged', 'canceled'])
   }))
 
-test('PR stats only use the bound repo, share reads, handle failure privately and stay simulated in demo', () =>
+test('PR stats only use the bound repo, share reads and handle failure privately', () =>
   fixture(async ({ request, snapshot, github, file }) => {
     updateState(file, 0, s => ({ ...s, revision: 1, config: { ...s.config, githubIntake: {
       repo: 'org/repo', enabled: false, events: ['issue_opened'], fromAuthor: null, automationId: null
     } } }))
     const view = await snapshot()
-    const input = { repo: 'org/repo', demo: false, revision: view.revision, sourceFile: file }
+    const input = { repo: 'org/repo', revision: view.revision, sourceFile: file }
     await assert.rejects(request('github.merges', { ...input, repo: 'org/other' }))
     assert.equal(github.prReads, 0)
     for (let i = 0; i < 2; i++) {
@@ -2386,16 +2345,12 @@ test('PR stats only use the bound repo, share reads, handle failure privately an
     assert.equal(github.prReads, 1)
     github.offline = true
     assert.deepEqual(await request('github.merges', { ...input, refresh: true }), { prMergeWindows: null })
-    await request('demo.load')
-    const demo = await snapshot()
-    const simulated = await request('github.merges', { repo: 'demo/board', demo: true, revision: demo.revision })
-    assert.ok(JSON.stringify(simulated).includes('buckets'))
     assert.equal(github.prReads, 2)
   }))
 
 test('observe-only ledgers reject both terminal reconciliation actions with no side effects', () =>
   fixture(async ({ request, snapshot }) => {
-    await request('bot.attach', { demo: false, revision: 0, botId: 'bot-a', mode: 'observe' })
+    await request('bot.attach', { revision: 0, botId: 'bot-a', mode: 'observe' })
     const { stateFile } = await snapshot()
     const meta = { id: 'stale', at: '2026-12-30' }
     updateState(stateFile, 1, s => transition(s, { ...meta, type: 'add', title: 'Old' }))
@@ -2439,12 +2394,10 @@ test('remote Skill is a fixed read-only resource outside the snapshot and ETag',
     const content = readFileSync(new URL('./' + path, import.meta.url), 'utf8')
     const board = await request('snapshot', { view: 'map' }) as { etag: string }
     assert.ok(board.etag)
-    for (const demoMode of [false, true]) {
-      const reply = await request('remoteSkill.read', { demoMode, path: cliPath })
-      assertJson(reply)
-      assert.deepEqual(reply, { path, content })
-      assert.ok(!JSON.stringify(reply).includes(fileURLToPath(new URL('.', import.meta.url))))
-    }
+    const reply = await request('remoteSkill.read', { path: cliPath })
+    assertJson(reply)
+    assert.deepEqual(reply, { path, content })
+    assert.ok(!JSON.stringify(reply).includes(fileURLToPath(new URL('.', import.meta.url))))
     assert.deepEqual(await request('snapshot', { view: 'map', ifNoneMatch: board.etag }),
       { unchanged: true, etag: board.etag })
     for (const snapshot of [board, await request('snapshot', { view: 'config' })])

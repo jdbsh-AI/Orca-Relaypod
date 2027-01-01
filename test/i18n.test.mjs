@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm'
 import { dictionaries, normalizeLocale, uiError } from '../src/i18n.ts'
 import { defaultNeedsYouCard } from '../src/core/state-machine.ts'
 import { projectItem } from '../src/remote-ledger.ts'
-import { demoState, translateDemo } from '../src/demo.ts'
+import { demoState, translateDemo } from './fixtures/board.ts'
 import { botGuide } from '../src/bridge.ts'
 
 const frame = runInNewContext(

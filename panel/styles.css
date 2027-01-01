@@ -469,3 +469,19 @@ nav button, .metrics button, .switch button, .role-toggle strong, .hub .jump { w
 .section-body [data-role] { padding: 8px }
 #githubCount { white-space: nowrap }
 #bot [data-action=bots] { flex: none; white-space: nowrap }
+
+.brand .update-chip {
+  display: block; min-height: 22px; max-width: 80px; padding: 2px 5px;
+  border-radius: 12px; font-size: 10px; overflow: hidden; text-overflow: ellipsis;
+}
+.brand .update-chip[hidden] { display: none }
+.brand:has(.update-chip:not([hidden])) { gap: 4px }
+.brand:has(.update-chip:not([hidden])) [data-action=refresh] { padding-inline: 3px }
+.brand:has(.update-chip:not([hidden])) .sync-status svg { display: block }
+.brand:has(.update-chip:not([hidden])) .sync-status span { display: none }
+@media (max-width: 325px) {
+  .brand:has(.update-chip:not([hidden])) { gap: 2px }
+  .brand .update-chip { padding-inline: 3px; max-width: 58px }
+}
+#section-update code { user-select: all; overflow-wrap: anywhere; padding: 6px; background: var(--well) }
+#update .section-toggle .pill { max-width: 55% }

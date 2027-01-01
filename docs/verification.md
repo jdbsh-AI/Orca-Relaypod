@@ -1,4 +1,4 @@
-# Relaypod v1.3.0 verification
+# Relaypod v1.4.0 verification
 
 The release candidate is a self-contained Orca plugin. The repository root contains the v2 manifest, MIT license, Worker, HTML panel, scheduler instructions and CLI. No build or npm install is required to run it.
 
@@ -6,20 +6,20 @@ The release candidate is a self-contained Orca plugin. The repository root conta
 
 | Check | Result |
 | --- | --- |
-| Node 24.24.0 tests | 192 passed, no failures or skips |
-| Orca test runner | 259 passed, including the 192 Node tests and 67 Worker tests. No failures or skips. |
+| Node 24.24.0 tests | 203 passed, no failures or skips |
+| Orca test runner | 271 passed, including the 203 Node tests and 68 Worker tests. No failures or skips. |
 | Orca types, validation, inspection and checks | Types generated. All three checks returned `valid: true` with no errors or reported warnings. |
 | TypeScript | TypeScript 5.9.3 passed `--strict --noEmit` with zero errors |
-| Release entry | Root-level version `1.3.0` from committed HEAD. The entry omits `sourcePath` and includes a 64-digit hexadecimal `contentHash` |
-| Packaging | Privacy keyword scan across all 39 tracked text files found no real host or Bot names, private project identifiers, personal paths or credentials. Git whitespace checks passed. |
+| Release entry | Root-level version `1.4.0` from committed HEAD. The entry omits `sourcePath` and includes a 64-digit hexadecimal `contentHash` |
+| Packaging | Privacy keyword scan across all 42 tracked text files found no real host or Bot names, private project identifiers, personal paths or credentials. Git whitespace checks passed. |
 
-Automated tests exercised chat intake, native question synchronization and retries, draft retention, refresh coalescing and lazy history loading with simulated services.
+Tests with simulated services verified that update checks wait for a visible panel, dismissals apply to one version, and only a verified newer release can be installed. They also checked that the retired sample controls and handlers are absent.
 
 Run `orca plugin release-entry . --json` on the release commit to reproduce the full hash. Editing this document changes the hashed content.
 
 ## Previous checks retained for reference
 
-This run excluded live Bot sessions, external Webhook delivery, installation and marketplace indexing. The browser matrix, interactive heatmap checks, documentation walkthrough and visual review below are historical results.
+This run excluded live Bot sessions, external Webhook delivery, installation, marketplace indexing and publication. No browser smoke scripts were rerun. The browser matrix, interactive heatmap checks, documentation walkthrough and visual review below are historical results.
 
 | Check | Result |
 | --- | --- |
@@ -29,14 +29,14 @@ This run excluded live Bot sessions, external Webhook delivery, installation and
 
 The browser smoke test exercises the real panel and Worker with simulated Orca services. Tests cover local and paired Bot selection, store isolation, Webhook handling, GitHub intake, decision reconciliation, exact-SHA admission, retry limits and timestamp handling. Panel tests verify that refreshes preserve all three tabs and that the first click switches views while requests are pending. The navigation tests simulate both development and installed plugin keys. Live installation, marketplace indexing, external delivery and remote Bot execution are outside these checks.
 
-## Recovery and Worker controls
+### Recovery and Worker controls
 
 - A temporary schema-v1 ledger retains its original bytes on read. The CLI and Worker validate both integer limits and allow zero automatic retries. Mise counts execution slots and additional live Bot Workers without counting the same dispatch twice.
 - Tests exercise all four failure kinds, duplicate event IDs, independent per-stage budgets, manual takeover, hard stops and the existing rejection circuit breaker. Resuming a failure cannot grant delivery approval.
 - Steering tests use simulated local and paired Bot directories. They check the exact argument vector, control-character removal, stale and inactive dispatches, environment mismatch, demo isolation and the filtered receipt. Chrome exercises Enter, Escape and focus navigation.
 - Reconciliation distinguishes missing evidence from an empty inventory. Tests cover both anomaly types, previous-stage receipts, truncated lists, optimistic locking, owner decisions, reset history and removal of invalidated delivery approvals. Recovery operates on the local ledger. Paired Items retain their native version checks.
 
-## Visual assets (reference)
+### Visual assets (reference)
 
 | Asset | Dimensions | Bytes |
 | --- | ---: | ---: |
@@ -47,7 +47,7 @@ The browser smoke test exercises the real panel and Worker with simulated Orca s
 | [Loop](../assets/screenshot-loop.png) | 1280 × 800 | 410,443 |
 | [Workflow](workflow-demo.gif) | 1200 × 480 | 586,056 |
 
-The five manifest PNGs total 1,944,050 bytes. This run checked file sizes and cover dimensions only. The workflow loops for eight seconds at 15 fps. Three decoded frames were checked for legibility and clipping. Screenshots use the English in-memory demo.
+The five manifest PNGs total 1,944,050 bytes. The earlier review checked file sizes and cover dimensions. The workflow loops for eight seconds at 15 fps. Three decoded frames were checked for legibility and clipping. The screenshots predate the removal of the sample board.
 
 ## Reproduce from the repository root
 

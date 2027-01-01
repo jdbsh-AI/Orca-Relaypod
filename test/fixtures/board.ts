@@ -1,9 +1,9 @@
-import { msg, type Locale } from './i18n.ts'
-import type { Difficulty, FactoryState } from './core/types.ts'
+import { msg as label, type Locale } from '../../src/i18n.ts'
+import type { Difficulty, FactoryState } from '../../src/core/types.ts'
 import type { HostResult } from 'orca/host'
-import { adoptWorktreeOrder, defaultNeedsYouCard, initialState, transition } from './core/state-machine.ts'
-import type { FactoryEvent } from './core/state-machine.ts'
-import { defaultConfig, roleConfig } from './core/effort-router.ts'
+import { adoptWorktreeOrder, defaultNeedsYouCard, initialState, transition } from '../../src/core/state-machine.ts'
+import type { FactoryEvent } from '../../src/core/state-machine.ts'
+import { defaultConfig, roleConfig } from '../../src/core/effort-router.ts'
 
 export const demoSpaces: HostResult<'workspace.list'>['workspaces'] = [
   ['5019', 'sidebar', 'feature/drag', 'local'],
@@ -34,7 +34,37 @@ export function demoConfig() {
   return config
 }
 
-// Exercise real transitions while keeping the entire demo in worker memory.
+const samples = {
+  expiry: ["仅调整过期提示文案", "Only the expiry message changed.", "期限切れの文言のみ変更しました。"],
+  passed: ["审查通过，等待验收", "Review passed. Awaiting acceptance.", "レビュー通過。検収待ちです。"],
+  regression: ["登录与超时回归用例通过", "Login and timeout regression tests passed.", "ログインとタイムアウトの回帰テストに合格しました。"],
+  tests: ["回归用例已通过", "Regression tests passed.", "回帰テストに合格しました。"],
+  draftLost: ["切换分支后仍会丢失草稿", "Drafts are still lost when switching branches.", "ブランチを切り替えると下書きが消えます。"],
+  task5010: ["修复空列表提示", "Fix the empty list message", "空のリストの案内を修正"],
+  task5011: ["保留上次工作区", "Restore the last workspace", "前回のワークスペースを復元"],
+  task5012: ["优化日志搜索", "Improve log search", "ログ検索を改善"],
+  task5013: ["统一图标尺寸", "Standardize icon sizes", "アイコンのサイズを統一"],
+  task5014: ["浅色主题对比度", "Improve light theme contrast", "ライトテーマのコントラストを改善"],
+  task5015: ["添加快捷键提示", "Add shortcut hints", "ショートカットのヒントを追加"],
+  task5016: ["修复滚动位置", "Fix scroll position", "スクロール位置を修正"],
+  task5017: ["跨分支保留编辑器草稿", "Keep editor drafts across branches", "ブランチ切り替え時に下書きを保持"],
+  task5018: ["调整登录会话过期提示", "Update the session expiry message", "セッション期限切れの案内を更新"],
+  task5019: ["侧栏拖拽时保持选中项", "Keep the selection while dragging in the sidebar", "サイドバーのドラッグ中も選択を維持"],
+  task5020: ["补齐导出文件名后缀", "Add missing file extensions on export", "エクスポート時に拡張子を補う"],
+  task5021: ["深色主题下的代码高亮", "Highlight code in dark mode", "ダークモードのコード強調表示"],
+  task5022: ["修复标签页重复打开", "Prevent duplicate tabs", "タブの重複を防止"],
+  demoQuestion: ["选择下一轮测试范围", "Choose the next test scope", "次のテスト範囲を選択"],
+  demoGist: ["搜索功能已通过初审。请确认发布前还要覆盖哪些场景。", "Search passed the initial review. Which scenarios should we test before release?", "検索機能の初回レビューが完了しました。リリース前に確認する項目を選んでください。"],
+  demoScope: ["需要验证哪些操作？", "What should we verify?", "どの操作を確認しますか？"],
+  demoKeys: ["键盘导航", "Keyboard navigation", "キーボード操作"],
+  demoDetail: ["用方向键切换结果，回车打开", "Move with arrow keys and open with Enter", "矢印キーで移動し、Enter で開く"],
+  demoFilter: ["组合筛选", "Combined filters", "複数条件の絞り込み"],
+  demoEmpty: ["空结果提示", "No results message", "検索結果がない場合の表示"],
+  demoTheme: ["深色模式", "Dark mode", "ダークモード"],
+  task5023: ["整理键盘导航路径", "Improve keyboard navigation", "キーボード操作の順序を整理"],
+}
+const msg = (locale: Locale, key: keyof typeof samples) => samples[key][{ zh: 0, en: 1, ja: 2 }[locale]]
+
 export function demoState(now = Date.now(), locale: Locale = 'zh'): FactoryState {
   let state = initialState(demoConfig())
   const at = (days: number) => new Date(now - days * 86400000).toISOString()
@@ -143,7 +173,7 @@ export function demoState(now = Date.now(), locale: Locale = 'zh'): FactoryState
     for (const entry of order.history) {
       const action = entry.action
       if (action === 'adopt' || action === 'start' || action === 'submit' || action === 'merge')
-        entry.summary = msg(locale, action)
+        entry.summary = label(locale, action)
     }
   }
   return state

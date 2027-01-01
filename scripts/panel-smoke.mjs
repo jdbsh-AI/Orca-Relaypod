@@ -1,8 +1,9 @@
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
-import { transition } from '../src/core/state-machine.ts'
-import { updateState } from '../src/core/store.ts'
-import { install } from '../worker.ts'
+import { demoState, demoSpaces, translateDemo } from '../test/fixtures/board.ts'
+import { initialState, transition } from '../src/core/state-machine.ts'
+import { deliveryWindows, readState, snapshotStats, updateState } from '../src/core/store.ts'
+import { associate, install } from '../worker.ts'
 import { loadModels } from '../src/bridge.ts'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -102,6 +103,7 @@ const stop = await install(
     listGhRepos: async () => [],
     listMergedPrTimes: async () => { throw Error('unexpected live request') },
     queryCli: async (args) => {
+      if (args[1] === 'worker-list') return { result: { workers: [] } }
       if (args[1] === 'worker-show') return { result: { worker: { dispatchId: args[3] } } }
       if (args[1] === 'send') {
         instructions.push(args)
@@ -222,15 +224,42 @@ try {
   p.setDefaultTimeout(4000)
   const errors = []
   p.on('pageerror', (err) => errors.push(err.message))
-  let scenario
+  let scenario, seeded
+  function fixtureBoard(snapshot, locale) {
+    const state = translateDemo(readState(stateFile), locale)
+    const question = demoState(seeded, locale).orders.at(-1)
+    state.orders.push(question)
+    const { orders, workspaces } = associate(state, demoSpaces, locale)
+    const roleThreads = { scheduler: [{ kind: 'bot-chat', title: 'Studio', state: 'working' }],
+      planner: [], developer: [], reviewer: [], acceptance: [] }
+    for (const order of orders) {
+      if (order.stage === 'merged' || order.stage === 'needs-you' || order.cancelledAt) continue
+      const role = order.stage === 'planned' ? 'planner' : order.stage === 'building' ? 'developer'
+        : order.reviewedSha ? 'acceptance' : 'reviewer'
+      roleThreads[role].push({ kind: 'worker', title: order.title, state: 'working' })
+    }
+    const config = { ...snapshot.config }
+    if (snapshot.bots) config.attachedBot = { botId: 'fixture', name: 'Studio', mode: 'workflow' }
+    const repoEntries = ['board', 'tools'].map((name, i) => ({ nameWithOwner: 'demo/' + name, owner: 'demo',
+      source: i ? 'gh' : 'orca-repo', isPrivate: !!i }))
+    return { ...snapshot, config, orders, workspaces, agents: [], roleThreads, anomalies: [],
+      concurrency: { runningWorkers: 5, limit: 5 }, stats: snapshotStats(orders), bots: [], bootstrap: null,
+      githubStatus: { connected: true, accounts: ['demo'], repoEntries, stale: false } }
+  }
   await p.exposeFunction('rpc', async (name, data) => {
     assert.ok(['zh', 'en', 'ja'].includes(data.locale))
-    const result = await requests[name](data)
+    if (name === 'factory.update.check') return { currentVersion: '1.3.0', installKind: 'dev', status: 'dev' }
+    if (name === 'factory.update.apply') throw Error('unexpected update')
+    if (seeded && name === 'factory.github.merges')
+      return { prMergeWindows: deliveryWindows([Date.now(), Date.now() - 86400000]) }
+    if (seeded && name === 'factory.snapshot') delete data.ifNoneMatch
+    let result = await requests[name](data)
     if (name !== 'factory.snapshot' || result.unchanged) return result
     assert.equal(result.locale, data.locale)
+    if (seeded) result = fixtureBoard(result, data.locale)
     if (!scenario) return result
     if (scenario.attachedBot) return {
-      ...result, demo: false, focusedBot: null,
+      ...result, focusedBot: null,
       config: { ...result.config, attachedBot: scenario.attachedBot },
       liveBotWork: { items: [], workers: [], stale: scenario.stale }
     }
@@ -239,7 +268,7 @@ try {
     const bot = { id: 'fixture', name: 'Studio', agent: 'codex', isLocal: !remote, attached,
       environment: remote ? 'Remote Host' : null, serverName: remote ? 'Remote Host' : null }
     return {
-      ...result, demo: false, bots: [bot], focusedBot: bot,
+      ...result, bots: [bot], focusedBot: bot,
       ...(attached && {
         anomalies: [{ orderId: '5020', kind: 'stale_dispatch' }, { orderId: '5021', kind: 'missing_worktree' }],
         roleThreads: { ...result.roleThreads, reviewer: [
@@ -410,8 +439,13 @@ try {
       svg.getAnimations({ subtree: true }).map((a) => a.animationName).sort()
     )
   assert.deepEqual(await hubAnimations(), [])
-  await click('[data-action="demo"]')
-  await p.waitForSelector('[data-action="clear"]')
+  assert.equal(await p.locator('[data-action=demo],[data-action=clear]').count(), 0)
+  seeded = Date.now()
+  const seed = demoState(seeded)
+  // Native questions are snapshot projections and never belong on disk.
+  seed.orders.pop()
+  updateState(stateFile, 0, () => ({ ...seed, revision: 1 }))
+  await p.evaluate(() => refresh(true))
   assert.ok(await badge.isHidden())
   assert.equal(await badge.getAttribute('title'), '')
   // Exercise the real worker and the already-open frame. Only synthesize Bot identities
@@ -525,7 +559,7 @@ try {
             await click('[data-action=sections][data-value=open]')
             assert.equal(await p.locator('.section-body:visible').count(), 7)
             assert.equal(await p.locator('select#githubRepos option[value="demo/board"]').count(), 1)
-            assert.equal(await p.locator('[data-action=saveGithub]').count(), 0)
+            assert.equal(await p.locator('[data-action=saveGithub]').count(), 1)
           }
           await layout(view, tag, lang, theme, width)
           if (view === 'map') {
@@ -768,8 +802,7 @@ try {
     )
   assert.deepEqual(await checkFrames(), Array(5).fill(true))
   await click('.role-toggle[data-value=developer]')
-  await click('#threads-developer .thread')
-  await p.waitForSelector('#toast:has-text("演示数据不支持跳转真实线程")')
+  assert.ok(await p.locator('#threads-developer .thread').count())
   await click('.role-toggle[data-value=developer]')
   await p.waitForSelector('#toast', { state: 'hidden' })
   const schedulerBadge = p.locator('.role-head .pill[data-value=scheduler]')
@@ -790,7 +823,7 @@ try {
   assert.deepEqual(await animations(), [])
   await checkFrames()
   const expandAll = async (width) => {
-    await p.locator('.role-toggle').evaluateAll(async (buttons) => {
+    await p.locator('.role-toggle[aria-expanded=false]').evaluateAll(async (buttons) => {
       for (const b of buttons) {
         b.click()
         await Promise.resolve()
@@ -877,7 +910,6 @@ try {
     for (const selector of ['#url', '[data-action=saveHook]', '[data-action=testHook]'])
       assert.ok(await p.locator('#webhook ' + selector).isDisabled())
   }
-  await checkHookDisabled()
   for (const role of ['planner', 'acceptance'])
     await p.selectOption('[data-role=' + role + '] [name=fixed]', 'high')
   const schedulerBefore = (await requests['factory.snapshot']()).config.roles.scheduler
@@ -897,7 +929,7 @@ try {
   await p.fill('input[name=note][data-id="5017"]', note)
   await click('[data-action="resolve"][data-value="cancel"]')
   await p.waitForSelector('.cancel-check:visible')
-  assert.equal((await requests['factory.snapshot']()).stats.needsYou, 3)
+  assert.equal((await requests['factory.snapshot']()).stats.needsYou, 2)
   await click('.cancel-check:visible [data-action=keep]')
   await click('[data-action="resolve"][data-value="approve"]')
   await p.waitForSelector('#toast:has-text("已记录裁决")')
@@ -907,15 +939,16 @@ try {
   await click('[data-action="resolve"][data-value="cancel"]')
   await click('.cancel-check:visible [data-action=confirmCancel]')
   await p.waitForSelector('.decision', { state: 'detached' })
-  assert.equal((await requests['factory.snapshot']()).stats.needsYou, 1)
+  assert.equal((await requests['factory.snapshot']()).stats.needsYou, 0)
   await click('[data-action="new"]')
   await p.fill('input[name=title]', '<img src=x onerror=alert(1)>'.repeat(6))
   await click('dialog .primary')
   await p.waitForSelector('#planned .ticket:nth-child(3)')
   assert.equal(await p.locator('img').count(), 0)
   assert.equal(await p.evaluate(() => document.body.scrollWidth), 320)
-  await click('[data-action="clear"]')
-  await p.waitForSelector('[data-action="demo"]')
+  seeded = null
+  updateState(stateFile, readState(stateFile).revision, s => ({ ...initialState(), revision: s.revision + 1 }))
+  await p.evaluate(() => refresh(true))
   assert.equal((await requests['factory.snapshot']()).orders.length, 0)
   await tab('config')
   await click('[data-action=sections][data-value=open]')
@@ -1319,7 +1352,7 @@ try {
   console.log('Remote guide, bootstrap, Map/Loop/Config light + dark 300/320/380 no overflow PASS')
   assert.deepEqual(errors, [])
   console.log(
-    'model change, save, approval, new order, escaping, demo isolation, Bot selection, copy, adoption and jump PASS'
+    'model change, save, approval, new order, escaping, fixture isolation, Bot selection, copy, adoption and jump PASS'
   )
 } finally {
   await browser.close()

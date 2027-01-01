@@ -28,6 +28,31 @@ export function locateCli(command = process.env.ORCA_CLI_COMMAND, execPath = pro
 }
 
 const execute = promisify(execFile)
+
+export function relaypodKey(key: unknown): key is string {
+  return typeof key === 'string' && key.length <= 128 && /^[a-z0-9][a-z0-9_-]*\.relaypod$/i.test(key)
+}
+
+export type PluginUpdateExit = {
+  exit: number
+  error?: { code?: unknown; data?: { approveCommand?: unknown }; approveCommand?: unknown }
+}
+
+// Keep the CLI's exit status for the approval flow. Never forward process errors.
+export async function updateRelaypod(key: string, run = execute): Promise<PluginUpdateExit> {
+  check(relaypodKey(key), '请求格式无效')
+  const { exit, stdout } = await run(locateCli(), ['plugin', 'update', key, '--json'], {
+    shell: false, timeout: 60_000, maxBuffer: 2 ** 20,
+    env: { ...process.env, ORCA_ENVIRONMENT: undefined, ORCA_PAIRING_CODE: undefined }
+  }).then(
+    ({ stdout }) => ({ exit: 0, stdout }),
+    err => ({ exit: err.code === 3 ? 3 : 1, stdout: String(err.stdout ?? '') })
+  )
+  let error
+  try { error = JSON.parse(stdout)?.error } catch { /* Exit 3 still requires approval. */ }
+  return { exit, error: error && { code: error.code, approveCommand: error.data?.approveCommand ?? error.approveCommand } }
+}
+
 const queries = { models: ['agent', 'models', '--json'], bots: ['bot', 'list', '--json'] }
 
 export class AutomationMissing extends Error {

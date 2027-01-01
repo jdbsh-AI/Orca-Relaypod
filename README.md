@@ -28,7 +28,7 @@ Switch between **Map**, **Loop** and **Config** with one click. The top bar stay
 
 ### Gallery
 
-The actual HTML panel running against a simulated host with demo data. Select an image to enlarge it.
+The screenshots show the HTML panel in a simulated host. Select an image to enlarge it.
 
 | Map · Dark | Map · Light | Loop · Dark | Loop · Light |
 | --- | --- | --- | --- |
@@ -80,7 +80,9 @@ orca plugin inspect . --json
 orca plugin dev load .
 ```
 
-1. Open **Relaypod** in the right sidebar and select **Load demo**. Try sending a task back in Loop. The demo stays in memory. Exit it before connecting a real Bot.
+Open **Config → Updates** to check manually or skip a version. While the panel is visible, Relaypod checks the community index for marketplace installs and GitHub Releases for Git installs. Results are cached for six hours. **Update now** runs `orca plugin update` and respects Orca’s approval prompts. Development and folder installs only support manual version checks.
+
+1. Open **Relaypod** in the right sidebar.
 2. Select a local Bot. Choose **Semi-auto** for manual PRs or **Fully automatic** for eligible auto-merges. **Set up pipeline** binds a per-Bot store, installs or updates the [scheduler Skill](skills/relaypod-scheduler/SKILL.md) and creates or reuses the wake rule. It leaves `SOUL.md` and `MEMORY.md` untouched. Choose **Read-only** for observation.
 3. Check all four readiness indicators — store binding, Skill, wake rule and Webhook. Copy the URL from the Bot’s wake rule into Config and save it in the OS keyring. **Test connection** makes a real POST and may wake the Bot. The optional Git baseline check reads the local repository without changing it.
 4. Switch Bots to see the isolation rules. A linked Bot opens its board, a new Bot gets a setup guide, an explicit preview keeps actions on the named previous Bot, and an ordinary workspace keeps the current board.
