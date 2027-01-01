@@ -6,6 +6,7 @@ import {
   openSync,
   readFileSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync
 } from 'node:fs'
@@ -173,7 +174,7 @@ function validate(s: FactoryState) {
   const items = new Set<number>()
   for (const o of s.orders) {
     check(
-      stages.includes(o.stage) &&
+      stages.includes(o.stage) && (o.stage !== 'canceled' || !!o.cancelledAt) &&
         levels.includes(o.difficulty) &&
         Number.isSafeInteger(o.consecutiveRejects) &&
         o.consecutiveRejects >= 0 &&
@@ -239,15 +240,40 @@ function validate(s: FactoryState) {
   return s
 }
 
-export function readState(file = statePath()): FactoryState {
+// Only display reads share validated state. The revision check under the lock always
+// decodes the file again and hands the updater its own mutable copy.
+type StateMemo = { mtimeMs: number; size: number; ino: number; state: FactoryState; json?: string }
+const recentStates = new Map<string, StateMemo>()
+
+function freezeSnapshot(value: unknown) {
+  if (!value || typeof value !== 'object' || Object.isFrozen(value)) return
+  for (const child of Object.values(value)) freezeSnapshot(child)
+  Object.freeze(value)
+}
+
+export function readState(file = statePath(), mode: 'copy' | 'snapshot' | 'fresh' = 'copy'): FactoryState {
   try {
-    const state = validate(JSON.parse(readFileSync(file, 'utf8')))
-    // Older schema-v1 ledgers have no card. Materialize it without a write or revision bump.
-    for (const order of state.orders) {
-      if (order.stage === 'needs-you' && !order.cancelledAt) order.needsYouCard ??= defaultNeedsYouCard(order)
+    const { mtimeMs, size, ino } = statSync(file)
+    let entry = recentStates.get(file)
+    if (mode === 'fresh' || !entry || entry.mtimeMs !== mtimeMs || entry.size !== size || entry.ino !== ino) {
+      const state = validate(JSON.parse(readFileSync(file, 'utf8')))
+      // Older schema-v1 ledgers have no card. Materialize it without a write or revision bump.
+      for (const order of state.orders) {
+        if (order.stage === 'needs-you' && !order.cancelledAt) order.needsYouCard ??= defaultNeedsYouCard(order)
+      }
+      if (mode === 'fresh') return state
+      entry = { mtimeMs, size, ino, state }
+      if (recentStates.size >= 8) recentStates.delete(recentStates.keys().next().value!)
+      recentStates.set(file, entry)
     }
-    return state
+    if (mode === 'snapshot') {
+      freezeSnapshot(entry.state)
+      return entry.state
+    }
+    // Non-panel callers keep the original independent, mutable return contract.
+    return JSON.parse(entry.json ??= JSON.stringify(entry.state))
   } catch (err) {
+    recentStates.delete(file)
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return initialState()
     throw new Error('无法读取工单库，请核对文件格式及权限', { cause: err })
   }
@@ -269,7 +295,7 @@ function lockState(file: string, expected: number) {
   }
   try {
     writeFileSync(fd, String(process.pid))
-    const previous = readState(file)
+    const previous = readState(file, 'fresh')
     if (previous.revision !== expected)
       throw Object.assign(new Error('revision 冲突，请刷新后重试'), { code: 'conflict' })
     return { previous, release }
@@ -293,6 +319,7 @@ function commitState(file: string, previous: FactoryState, next: FactoryState) {
       closeSync(output)
     }
     renameSync(tmp, file)
+    recentStates.delete(file)
   } catch (err) {
     if (existsSync(tmp)) unlinkSync(tmp)
     throw err
@@ -336,6 +363,11 @@ export function stats(orders: WorkOrder[]) {
     else counts.running++
   }
   return counts
+}
+
+// Count the same deduplicated threads the Map renders. Slot reservations stay independent.
+export function runningWorkers(threads: { kind: string; state: string }[]) {
+  return threads.filter(t => t.kind === 'worker' && t.state === 'working').length
 }
 
 type WorkerObservation = { dispatchId?: string | null; state: string }
@@ -412,7 +444,7 @@ const dayLabel = (day: number) => new Date(day * 86400000).toISOString().slice(0
 // Remote Items use epoch zero when no usable timestamp is available.
 const validMergeTime = (time: number) => Number.isFinite(time) && time > 0
 
-function mergeTime(order: WorkOrder) {
+export function mergeTime(order: WorkOrder) {
   const explicit = Date.parse(order.mergedAt ?? '')
   if (validMergeTime(explicit)) return explicit
   for (let i = (order.history?.length ?? 0) - 1; i >= 0; i--) {
@@ -428,12 +460,19 @@ function mergeTime(order: WorkOrder) {
 // Keep the CLI and status bar on the compact stats() contract.
 export function snapshotStats(orders: WorkOrder[], now = Date.now()) {
   const visible = orders.filter(o => o.pendingAction !== 'create')
+  const mergeWindows = deliveryWindows(visible.filter(o => !o.cancelledAt && o.stage === 'merged').map(mergeTime), now)
+  const week = mergeWindows['7d']
+  return {
+    ...stats(visible), mergeWindows, merged7d: week.total,
+    daily: week.buckets.map(({ label, count }) => ({ date: label, count }))
+  }
+}
+
+export function deliveryWindows(times: number[], now = Date.now()): MergeWindows {
   const today = dayNumber(new Date(now))
   const merges: { day: number; hour: number }[] = []
   let first = today
-  for (const order of visible) {
-    if (order.cancelledAt || order.stage !== 'merged') continue
-    const time = mergeTime(order)
+  for (const time of times) {
     // stats.merged counts statuses. Window totals count only dated merges in their buckets.
     if (!validMergeTime(time) || time > now) continue
     const date = new Date(time)
@@ -473,15 +512,10 @@ export function snapshotStats(orders: WorkOrder[], now = Date.now()) {
   // Twelve weeks for short histories. Widen all twelve intervals together
   // for longer histories so the oldest merge stays in the all-time total.
   const size = Math.max(7, Math.ceil(span / 12))
-  const mergeWindows: MergeWindows = {
+  return {
     today: { total, buckets },
     '7d': calendar(7, 1),
     '30d': calendar(30, 1),
     all: calendar(12 * size, size)
-  }
-  const week = mergeWindows['7d']
-  return {
-    ...stats(visible), mergeWindows, merged7d: week.total,
-    daily: week.buckets.map(({ label, count }) => ({ date: label, count }))
   }
 }

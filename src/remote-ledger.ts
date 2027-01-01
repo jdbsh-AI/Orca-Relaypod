@@ -226,20 +226,32 @@ export function linkedNumber(order: WorkOrder) {
 
 // Snapshot only. Native questions never enter the persisted ledger or its state machine.
 export function projectLocalQuestions(state: FactoryState, items: BotRuntime['items']) {
-  const waiting = new Map(items.filter(i => i.status === 'needs_you' && i.nativeQuestion)
-    .map(i => [i.number, i]))
+  const remaining = new Map(items.map(i => [i.number, i]))
+  const recorded = new Set<string>()
   const orders = state.orders.map(order => {
-    const item = waiting.get(linkedNumber(order) ?? 0)
-    if (!item || order.cancelledAt || order.stage === 'merged') return order
-    waiting.delete(item.number)
+    for (const record of [order, ...order.history, ...order.reviews])
+      if (record.dispatchId) recorded.add(record.dispatchId)
+    const item = remaining.get(linkedNumber(order) ?? 0)
+    if (!item) return order
+    remaining.delete(item.number)
+    if (!item.nativeQuestion || item.status !== 'needs_you' || order.cancelledAt || order.stage === 'merged') return order
     return { ...order, stage: 'needs-you' as const, orcaItemNumber: item.number,
       nativeQuestion: item.nativeQuestion, needsYouCard: undefined }
   })
-  for (const item of waiting.values()) {
-    const at = date(item.nativeQuestion?.askedAt)
+  // A later merge or reset can move the link out of the final history entry.
+  for (const order of state.orders)
+    for (const step of order.history) if (step.orcaItemNumber) remaining.delete(step.orcaItemNumber)
+  for (const item of remaining.values()) {
+    const question = item.status === 'needs_you' && item.nativeQuestion
+    if (!question && (!['in_progress', 'waiting', 'done'].includes(item.status) ||
+      item.dispatchIds.some(id => recorded.has(id)))) continue
+    const at = date(item.updatedAt ?? item.nativeQuestion?.askedAt)
+    const done = item.status === 'done'
     orders.push({
       id: 'native-' + item.number, orcaItemNumber: item.number, title: item.title,
-      stage: 'needs-you', nativeQuestion: item.nativeQuestion, tags: [], difficulty: 'medium',
+      stage: question ? 'needs-you' : done ? 'merged' : 'building',
+      remoteStage: item.status, dispatchId: item.dispatchIds.at(-1),
+      ...(done && { mergedAt: at }), nativeQuestion: item.nativeQuestion, tags: [], difficulty: 'medium',
       createdAt: at, updatedAt: at, history: [], reviews: [], consecutiveRejects: 0,
       highRisk: false, circuitBroken: false
     })

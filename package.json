@@ -1,7 +1,7 @@
 {
   "name": "relaypod",
   "description": "Relaypod brings team handoffs, independent review and delivery tracking to the Orca sidebar.",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "private": true,
   "repository": "https://github.com/jdbsh-AI/Orca-Relaypod",
   "homepage": "https://github.com/jdbsh-AI/Orca-Relaypod#readme",

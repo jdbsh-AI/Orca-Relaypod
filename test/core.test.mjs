@@ -464,7 +464,7 @@ test('Bot runtime projects only known fields, coalesces reads and expires per id
   const [a, b] = await Promise.all([load(name, 'bot'), load(name, 'bot')])
   assert.deepEqual(
     calls,
-    ['item', 'work'].map((kind) => [['bot', kind, 'list', '--bot', kind === 'item' ? 'bot' : name, '--json'], 2500])
+    ['item', 'work'].map((kind) => [['bot', kind, 'list', '--bot', kind === 'item' ? 'bot' : name, ...(kind === 'item' ? ['--all'] : []), '--json'], 2500])
   )
   assert.deepEqual(a, {
     items: [{ number: 1, title: '事项', status: 'in_progress', dispatchIds: ['d'] }],
@@ -478,6 +478,9 @@ test('Bot runtime projects only known fields, coalesces reads and expires per id
   await load(name, 'bot')
   assert.equal(calls.length, 2)
   now += 600
+  await load(name, 'bot')
+  assert.equal(calls.length, 2)
+  now += 700
   await load(name, 'bot')
   assert.equal(calls.length, 4)
   assert.deepEqual(await load(name, 'other'), { items: [], workers: [], stale: true })
@@ -975,7 +978,8 @@ test('worker-show supports structured pane and resource identifiers and rejects 
     [{ ok: true, result: { focus: { navigated: false }, navigated: true } }, false],
     [{ ok: true, result: { navigated: false } }, false],
     [{ ok: false, result: { focus: { navigated: true } } }, false],
-    [{ ok: true, result: {} }, true],
+    [{ ok: true, result: {} }, false],
+    [{ ok: true, result: { focus: { navigated: null }, navigated: true } }, false],
     [{ ok: true, result: { focus: { navigated: true } } }, true]
   ]) assert.deepEqual(await switchTerminal('structworker_one', async () => response), { navigated })
 })
@@ -1136,9 +1140,179 @@ test('local Item collection follows safe cursors within one budget and discards 
   })
   const first = await load('Example', 'id')
   assert.equal(first.items[0].nativeQuestion.eventId, 'e51')
-  assert.deepEqual(calls[1], ['bot', 'item', 'list', '--bot', 'id', '--cursor', 'next', '--json'])
+  assert.deepEqual(calls[1], ['bot', 'item', 'list', '--bot', 'id', '--all', '--cursor', 'next', '--json'])
   stale = true
   const second = await load('Example', 'id', true)
   assert.equal(second.stale, true)
   assert.deepEqual(second.items, [])
+})
+
+test('terminal reconciliation releases slots without granting a delivery approval', async () => {
+  const { concurrency, runningWorkers } = await import('../src/core/store.ts')
+  const one = start(apply(auto(), 'add'), { dispatchId: 'ctx_old' })
+  const full = start(apply(one, 'add', { id: 'two' }), { id: 'two', dispatchId: 'ctx_other', worktreeId: 'other' })
+  assert.equal(concurrency(full).active, 2)
+  assert.equal(runningWorkers([]), 0)
+  assert.equal(runningWorkers([{ kind: 'bot-chat', state: 'working' }, { kind: 'worker', state: 'waiting' },
+    { kind: 'worker', state: 'working' }]), 1)
+  for (const action of ['complete', 'cancel']) {
+    const result = apply(full, 'reconcile', { action, kind: 'stale_dispatch' })
+    assert.equal(concurrency(result).available, 1)
+    assert.equal(result.orders[0].stage, action === 'complete' ? 'merged' : 'canceled')
+    assert.equal(result.orders[0].history.at(-1).dispatchId, 'ctx_old')
+    assert.equal(stats(result.orders).merged, Number(action === 'complete'))
+    const archived = apply(accepted(auto()), 'reconcile', { action, kind: 'missing_worktree' })
+    assert.deepEqual(archived.mergeQueue, [])
+    assert.equal(archived.orders[0].approvedSha, undefined)
+    assert.throws(() => start(result))
+  }
+})
+
+test('local Items project once by number, preserving ledger ownership and dated delivery', async () => {
+  const { projectLocalQuestions } = await import('../src/remote-ledger.ts')
+  const ledger = apply(auto(), 'add')
+  ledger.orders[0].orcaItemNumber = 5
+  const before = structuredClone(ledger)
+  const load = createBotRuntimeLoader(async args => {
+    if (args[1] === 'item') assert.ok(args.includes('--all'))
+    const items = ['in_progress', 'waiting', 'done', 'done', 'done'].map((status, i) =>
+      ({ number: [1, 2, 3, 3, 5][i], status, title: 'Item', completedAt: '2026-12-30T12:00:00Z' }))
+    return { ok: true, result: { botId: 'test', items: args[1] === 'item' ? items : [] } }
+  })
+  const view = projectLocalQuestions(ledger, (await load('Example', 'test')).items)
+  assert.deepEqual(stats(view.orders), { running: 2, planned: 1, needsYou: 0, merged: 1 })
+  assert.equal(snapshotStats(view.orders, Date.parse('2026-12-31')).merged7d, 1)
+  assert.deepEqual(ledger, before)
+})
+
+test('activity probes are bounded, nonblocking, scoped and cached for 20 seconds', async t => {
+  const { workerActivity } = await import('../src/bridge.ts')
+  t.mock.timers.enable({ apis: ['Date'], now: 1700000000000 })
+  const probe = workerActivity()
+  const pending = Promise.withResolvers()
+  let calls = 0
+  const query = async (args, timeout) => {
+    calls++
+    assert.ok(timeout <= 2500)
+    await pending.promise
+    return { result: { worker: { dispatchId: args[3], lastActivityAt: Date.now(), progressNote: 'First' } } }
+  }
+  const get = (id, scope = 'a') => probe(scope, 'ctx_' + id, query)
+  for (let n = 0; n < 8; n++) assert.equal(get(n), undefined)
+  assert.equal(calls, 4)
+  pending.resolve()
+  await new Promise(setImmediate)
+  assert.equal(get(0).progressNote, 'First')
+  assert.equal(get(0, 'b'), undefined)
+  assert.equal(calls, 5)
+  t.mock.timers.tick(20001)
+  assert.equal(get(0), undefined)
+  assert.equal(calls, 6)
+})
+
+test('merged PR reader validates the repo, uses restricted gh argv, and returns timestamps only', async t => {
+  const { listMergedPrTimes } = await import('../src/bridge.ts')
+  const bin = githubFixture(t)
+  const path = process.env.PATH
+  t.after(() => { process.env.PATH = path })
+  process.env.PATH = bin
+  for (const bad of ['--org/repo', 'a/..', 'a/.', 'user/repo;ls', 'org/repo/other'])
+    await assert.rejects(listMergedPrTimes(bad), /owner\/repo/)
+  writeFileSync(join(bin, 'gh'), `#!/bin/sh
+[ "$GH_HOST" = github.com ] && [ "$GH_PROMPT_DISABLED" = 1 ] || exit 1
+[ "$*" = "pr list --repo org/repo --state merged --limit 100 --json number,mergedAt,title" ] || exit 1
+echo '[{"number":1,"mergedAt":"2026-12-31T00:00:00Z","title":"private"}]'
+`, { mode: 0o700 })
+  assert.deepEqual(await listMergedPrTimes('org/repo'), [Date.parse('2026-12-31')])
+})
+
+test('a later ledger history entry does not resurrect a linked Done Item', async () => {
+  const { projectLocalQuestions } = await import('../src/remote-ledger.ts')
+  const ledger = apply(accepted(auto()), 'merge', { headSha: 'abcdef0' })
+  ledger.orders[0].history[1].orcaItemNumber = 71
+  const done = { status: 'done', number: 71, title: 'Already delivered', dispatchIds: [] }
+  assert.deepEqual(projectLocalQuestions(ledger, [done]), ledger)
+})
+
+test('failed gh owners back off for ten minutes and unsupported connectors are not retried', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1700000000000 })
+  let connectors = 0, owners = 0
+  const bridge = createGithubBridge(async args => {
+    if (args[1] === 'connectors') { connectors++; throw Error('unsupported') }
+    return { result: { connected: ['github'], automations: [], repos: [{ gitUsername: 'Missing' }] } }
+  }, undefined, async () => { owners++; throw Error('offline') })
+  const refresh = () => bridge.loadBotGithubStatus('one', 'Alpha', null, 'refresh')
+  await refresh()
+  t.mock.timers.tick(599999)
+  await refresh()
+  assert.equal(owners, 1)
+  t.mock.timers.tick(1)
+  await refresh()
+  assert.equal(owners, 2)
+  assert.equal(connectors, 1)
+})
+
+test('snapshot SWR coalesces, pushes content and health transitions and loses to a later refresh', async t => {
+  let now = 100, pushes = 0
+  t.mock.method(Date, 'now', () => now)
+  const flights = []
+  const read = cached(() => {
+    const flight = Promise.withResolvers()
+    flights.push(flight)
+    return flight.promise
+  }, [], 100)
+  const snapshot = () => read(false, () => pushes++)
+  const flush = () => new Promise(setImmediate)
+  const cold = snapshot()
+  await flush()
+  flights[0].resolve([1])
+  assert.deepEqual(await cold, { value: [1], stale: false })
+  for (const [result, count] of [[[1], 0], [[2], 1], [null, 2], [null, 2], [[2], 3]]) {
+    now += 101
+    const before = flights.length
+    const [a, b] = await Promise.all([snapshot(), snapshot()])
+    assert.deepEqual(a, b)
+    assert.equal(a.revalidating, true)
+    assert.equal(flights.length, before + 1)
+    if (result) flights.at(-1).resolve(result)
+    else flights.at(-1).reject(Error('offline'))
+    await flush()
+    assert.equal(pushes, count)
+    assert.deepEqual(await snapshot(), { value: result ?? [2], stale: !result })
+  }
+  now += 101
+  assert.equal((await snapshot()).revalidating, true)
+  const poll = flights.at(-1)
+  const joined = read()
+  const fresh = read(true)
+  await flush()
+  assert.notEqual(poll, flights.at(-1))
+  flights.at(-1).resolve([3])
+  assert.deepEqual((await fresh).value, [3])
+  poll.resolve([0])
+  assert.deepEqual((await joined).value, [3])
+  await flush()
+  assert.deepEqual((await snapshot()).value, [3])
+  assert.equal(pushes, 3)
+})
+
+test('local SWR keeps the last good Items during independent worker and Item outages', async t => {
+  let now = 100, offline = '', pushes = 0
+  t.mock.method(Date, 'now', () => now)
+  const load = createBotRuntimeLoader(async ([, kind]) => {
+    if (kind === offline) throw Error('timeout')
+    return { ok: true, result: { botId: 'fixture', items: kind === 'item'
+      ? [{ number: 1, title: 'task', status: 'planned' }] : [{ id: 'w', title: 'worker', state: 'working' }] } }
+  })
+  const snapshot = () => load('Example', 'fixture', false, () => pushes++)
+  const first = await snapshot()
+  assert.equal(first.items.length, 1)
+  assert.equal(first.workers.length, 1)
+  for (offline of ['item', 'work', '']) {
+    now += 5000
+    assert.equal((await snapshot()).revalidating, true)
+    await new Promise(setImmediate)
+    assert.deepEqual(await snapshot(), { ...first, stale: !!offline })
+  }
+  assert.equal(pushes, 4)
 })

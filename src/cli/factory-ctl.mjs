@@ -21,6 +21,7 @@ const usage = [
   'node src/cli/factory-ctl.mjs <command> [--bot <botId>] [--state <path>] [--json] [--full]',
   '--full  工单写入与 order list 返回完整履历，order show 默认完整',
   'init | status | mise | reconcile --json',
+  'reconcile <id> --kind missing_worktree|stale_dispatch --action needs-you|planned|complete|cancel --revision <n>',
   'order add --title <title> [--difficulty easy|medium|hard] [--high-risk] | order list | order show <id>',
   'order adopt --title <title> --workspace-id <id> --branch <branch> [--name <name>] [--path <path>] [--host <host>] [--difficulty <level>] [--high-risk]',
   'stage start <id> --role developer --difficulty <level> [--worktree <id>] [--dispatch <id>]',
@@ -163,7 +164,17 @@ async function main() {
         attached ? (bot && !bot.stale ? bot.workers : null) : activeDispatches().catch(() => null),
         localWorkspaces().catch(() => null)
       ])
-      return { revision: state.revision, anomalies: reconcileDiagnostics(state, workers, spaces),
+      const anomalies = reconcileDiagnostics(state, workers, spaces)
+      if (sub || v.action || v.kind) {
+        check(positionals.length === 2 && /^(0|[1-9]\d*)$/.test(v.revision) &&
+          ['needs-you', 'planned', 'complete', 'cancel'].includes(v.action) &&
+          anomalies.some(a => a.orderId === sub && a.kind === v.kind), '请核对异常、操作与 --revision')
+        const saved = save(s => transition(s, {
+          type: 'reconcile', id: sub, kind: v.kind, action: v.action, at: new Date().toISOString()
+        }))
+        return { revision: saved.revision, order: summarizeOrder(saved.orders.find(o => o.id === sub)) }
+      }
+      return { revision: state.revision, anomalies,
         incomplete: { workers: !workers, workspaces: !spaces } }
     }
     case 'stage needs-you-cmd': {

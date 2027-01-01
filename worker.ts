@@ -1,7 +1,8 @@
 import { msg, normalizeLocale, uiError, type Locale } from './src/i18n.ts'
 import type { OrcaWorkerApi, JsonValue } from 'orca/worker'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, watchFile, unwatchFile } from 'node:fs'
+import { existsSync, watch, watchFile, unwatchFile } from 'node:fs'
+import { basename, dirname } from 'node:path'
 import type { HostResult } from 'orca/host'
 import {
   botGuide,
@@ -25,6 +26,11 @@ import {
   cached,
   loadModels,
   loadBots,
+  listBotItems,
+  listMergedPrTimes,
+  validPrRepo,
+  workerActivity,
+  type WorkerProgress,
   listGhRepos,
   loadBotGithubStatus,
   syncGithubAutomation,
@@ -38,6 +44,7 @@ import { answerCommand, validEvent } from './src/native-question.ts'
 import { linkedNumber, projectItem, projectLedger, projectLocalQuestions, remoteText } from './src/remote-ledger.ts'
 import {
   PolicySyncError,
+  readRemoteSkill,
   remotePolicy,
   remoteTarget,
   bootstrapTarget,
@@ -71,6 +78,8 @@ import type {
 import {
   botStatePath,
   concurrency,
+  deliveryWindows,
+  runningWorkers,
   reconcileDiagnostics,
   defaultStatePath,
   readState,
@@ -78,6 +87,7 @@ import {
   statePath,
   stats,
   snapshotStats,
+  mergeTime,
   updateState,
   updateStateAsync,
   validateGithubIntake
@@ -86,6 +96,7 @@ import { demoConfig, demoState, demoSpaces, translateDemo } from './src/demo.ts'
 
 const services = {
   queryCli: queryLocalCli,
+  listMergedPrTimes,
   loadModels,
   loadBots,
   listGhRepos,
@@ -261,19 +272,63 @@ export function associate(state: FactoryState, spaces: Space[], locale: Locale =
   return { workspaces, orders }
 }
 
+type BoardOrder = ReturnType<typeof associate>['orders'][number]
+const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('base64url').slice(0, 16)
+
+function boardOrders(state: FactoryState, orders: BoardOrder[], scoped: boolean) {
+  const merged = orders.flatMap((order, i) => order.stage === 'merged' && !order.cancelledAt
+    ? [{ order, time: mergeTime(state.orders[i]) || 0, i }] : [])
+    .sort((a, b) => b.time - a.time || b.i - a.i)
+  const archived: BoardOrder[] = []
+  const recent: BoardOrder[] = []
+  for (const { order } of merged) {
+    if (recent.length < 20 || (order.worktreeStillAlive && !order.reused)) recent.push(order)
+    else archived.push(order)
+  }
+  if (!scoped) {
+    const hidden = new Set(archived)
+    return { visible: orders.filter(o => !hidden.has(o)), archived, mergedTotal: merged.length }
+  }
+  const active = orders.filter(o => o.stage !== 'merged' || o.cancelledAt)
+  // Keep all decision data and jump targets. Remote Items do not have local
+  // reviews, and their projected timestamps/history are only used for stats.
+  const remote = !!state.config.attachedBot?.environment
+  const visible = [
+    ...active.map(o => {
+      if (!remote) return o
+      const { createdAt, updatedAt, lastAction, lastReview, tags, remoteRound, ...card } = o
+      return card
+    }),
+    ...recent.map(o => ({
+      id: o.id, title: o.title, stage: o.stage, mergedAt: o.mergedAt, orcaItemNumber: o.orcaItemNumber,
+      difficulty: o.difficulty, suggestedDifficulty: o.suggestedDifficulty, highRisk: o.highRisk || undefined,
+      reviewedSha: o.reviewedSha, dispatchId: o.dispatchId, worktree: o.worktree ?? undefined,
+      worktreeId: o.worktree?.workspaceId ? undefined : o.worktreeId,
+      worktreeStillAlive: remote ? o.worktreeStillAlive || undefined : o.worktreeStillAlive,
+      reused: o.reused || undefined, remoteStage: remote ? undefined : o.remoteStage,
+      lastAction: o.lastAction?.action === 'reconcile' ? o.lastAction : undefined
+    }))
+  ]
+  return { visible, archived, mergedTotal: merged.length }
+}
+
 function untrackedWork(state: FactoryState, runtime: BotRuntime) {
   const recorded = new Set<string>()
   const linkedItems = new Set<number>()
   for (const order of state.orders) {
     const item = linkedNumber(order)
     if (item) linkedItems.add(item)
+    for (const step of order.history) if (step.orcaItemNumber) linkedItems.add(step.orcaItemNumber)
     if (order.dispatchId) recorded.add(order.dispatchId)
     for (const step of [...order.history, ...order.reviews]) {
       if (step.dispatchId) recorded.add(step.dispatchId)
     }
   }
   const items = runtime.items.filter(item => {
-    if (linkedItems.has(item.number)) return false
+    if (linkedItems.has(item.number)) {
+      for (const id of item.dispatchIds) recorded.add(id)
+      return false
+    }
     linkedItems.add(item.number)
     return item.status === 'needs_you' || !item.dispatchIds.some(id => recorded.has(id))
   })
@@ -293,7 +348,7 @@ function untrackedWork(state: FactoryState, runtime: BotRuntime) {
   }
 }
 type Agent = HostResult<'agents.list'>['agents'][number]
-type Thread = {
+type Thread = WorkerProgress & {
   id: string
   title: string
   kind: 'bot-chat' | 'worker'
@@ -406,7 +461,8 @@ export function roleThreads(
   // Join projected orders with live dispatches. A ledger entry alone never proves liveness.
   const dispatched = new Map<string, (typeof orders)[number]>()
   for (const [index, order] of orders.entries()) {
-    if (order.cancelledAt || order.approvedSha) continue
+    // A native local Item describes status only. Infer its role from the live Worker.
+    if (order.cancelledAt || order.approvedSha || (!bot?.environment && order.remoteStage)) continue
     if (
       (executionDispatch(state.orders[index]) || (bot?.environment && order.stage === 'planned')) &&
       validDispatch(order.dispatchId)
@@ -478,6 +534,7 @@ export function roleThreads(
       thread.dispatchId = dispatchId
       dispatches.set(dispatchId, thread)
     }
+    if (worker.startedAt) thread.startedAt = worker.startedAt
     thread.state =
       worker.state === 'waiting'
         ? 'waiting'
@@ -542,10 +599,13 @@ export function deactivate() {
 }
 
 export async function install(orca: OrcaWorkerApi, deps: typeof services, home?: string) {
-  let storedLocale = await orca.storage.get('uiLocale').catch(() => null)
+  const [initialLocale, saved] = await Promise.all([
+    orca.storage.get('uiLocale').catch(() => null),
+    orca.storage.get('modelDirectory').catch(() => null)
+  ])
+  let storedLocale = initialLocale
   let locale = normalizeLocale(storedLocale)
   let savingLocale = Promise.resolve()
-  const saved = await orca.storage.get('modelDirectory').catch(() => null)
   const models = cached(
     async () => {
       const list = await deps.loadModels()
@@ -559,11 +619,31 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
     },
     parseModels(Array.isArray(saved) ? saved : [])
   )
-  const rawBots = cached(deps.loadBots, [], 15000)
-  const bots = async (refresh = false) => {
-    const { value, stale } = await rawBots(refresh)
-    return { value: value.map(withLocation), stale }
+  let rawBots = cached(deps.loadBots, [], 15000)
+  const bots = async (refresh = false, onUpdate?: () => void) => {
+    // A verification must never join a directory read started before the click.
+    if (refresh) rawBots = cached(deps.loadBots, [], 15000)
+    const { value, stale, revalidating } = await rawBots(refresh, onUpdate)
+    return { value: value.map(withLocation), stale, ...(revalidating && { revalidating }) }
   }
+  let disposed = false
+  let syncTimer: ReturnType<typeof setTimeout> | undefined
+  function revalidated() {
+    remoteFrame = undefined
+    if (disposed || demo || syncTimer) return
+    syncTimer = setTimeout(() => {
+      syncTimer = undefined
+      if (!disposed && !demo) orca.panels.post('factory.updated', { revalidated: true })
+    }, 16)
+  }
+  let progressTimer: ReturnType<typeof setTimeout> | undefined
+  const activity = workerActivity(() => {
+    if (disposed) return
+    clearTimeout(progressTimer)
+    progressTimer = setTimeout(() => {
+      if (!disposed && !demo) orca.panels.post('factory.updated', { progress: true })
+    }, 100)
+  })
   const remote = remoteHosts(deps.queryCli, deps.listGhRepos)
   type Directory = Awaited<ReturnType<typeof bots>>
   let homeLookup: { name: string; id: string; runtime?: BotRuntime; read: ReturnType<typeof cached<string | null>> } | undefined
@@ -601,10 +681,10 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
   function verifySelector(input: Input, environment: string | null) {
     check(input.environment === undefined || input.environment === environment, '远端主机不匹配，请刷新')
   }
-  async function botWork(attached: AttachedBot, directory: Directory) {
+  async function botWork(attached: AttachedBot, directory: Directory, refresh: boolean, deadline?: number) {
     const unavailable: BotRuntime = { items: [], workers: [], stale: true }
     const bot = localBot(attached, directory)
-    if (!bot) return { runtime: unavailable, homeChat: null }
+    if (!bot) return { runtime: unavailable, homeChat: null, revalidating: false }
     // Only pass the name from the local Bot directory, never the settings or RPC payload.
     if (homeLookup?.id !== bot.id || homeLookup.name !== bot.name) {
       homeLookup = {
@@ -618,23 +698,26 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
     const source = file
     let timer: ReturnType<typeof setTimeout> | undefined
     let deferred = false
-    const read = deps.loadBotRuntime(bot.name, bot.id).catch(() => unavailable).then(runtime => {
+    const read = Promise.all([
+      deps.loadBotRuntime(bot.name, bot.id, refresh, revalidated).catch(() => unavailable),
+      entry.read(refresh, revalidated)
+    ]).then(([runtime, chat]) => {
       entry.runtime = runtime
-      if (deferred && !demo && homeLookup === entry && file === source)
+      if (deferred && !disposed && !demo && homeLookup === entry && file === source)
         orca.panels.post('factory.updated', { items: true })
-      return runtime
+      return { runtime, homeChat: chat.stale ? null : chat.value, revalidating: chat.revalidating }
     })
-    const fallback = new Promise<BotRuntime>(resolve => {
+    if (refresh) return read
+    // Spend the first frame budget across directory + inventory, not once per
+    // command. Never query a name from the ledger before verifying the directory.
+    const budget = deadline && !entry.runtime ? Math.max(0, deadline - Date.now()) : 300
+    const fallback = new Promise<Awaited<typeof read>>(resolve => {
       timer = setTimeout(() => {
         deferred = true
-        resolve({ ...(entry.runtime ?? unavailable), stale: true })
-      }, 300)
+        resolve({ runtime: { ...(entry.runtime ?? unavailable), stale: true }, homeChat: null, revalidating: true })
+      }, budget)
     })
-    const [runtime, chat] = await Promise.all([
-      Promise.race([read, fallback]).finally(() => clearTimeout(timer)),
-      entry.read()
-    ])
-    return { runtime, homeChat: chat.stale ? null : chat.value }
+    return Promise.race([read, fallback]).finally(() => clearTimeout(timer))
   }
   let demo: FactoryState | undefined
   const configuredFile = async () => statePath(String((await orca.settings.get('stateFile')) || ''))
@@ -653,7 +736,8 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
   let lastNeeds = 0
   let lastHook = 0
   let pendingCreate = false
-  const current = () => demo ?? readState(file)
+  let activeWrites = 0
+  const current = () => demo ?? readState(file, activeWrites ? 'fresh' : 'snapshot')
   let focusedContext: FocusContext | null = null
   let lastContextKey: string | null | undefined
   let lastActiveIds = new Set<string>()
@@ -720,7 +804,7 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
         const matches = (b?: AttachedBot) => b?.botId === id && (b.environment ?? null) === (server ?? null)
         attached =
           matches(current().config.attachedBot) ||
-          (existsSync(target) && matches(readState(target).config.attachedBot))
+          (existsSync(target) && matches(readState(target, activeWrites ? 'fresh' : 'snapshot').config.attachedBot))
       } catch {
         // An unreadable or invalid store must never replace the current board.
       }
@@ -787,20 +871,64 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
         ? await activeDispatches(deps.queryCli).catch(() => null) : null
     return reconcileDiagnostics(state, workers, spaces && !spaces.truncated ? spaces.workspaces : null)
   }
-  async function snapshot(input: Input): Promise<unknown> {
+  let archive: { source: string; revision: number; demo: boolean; focus: number; locale: Locale
+    token: string; orders: BoardOrder[] } | undefined
+  let readiness: { source: string; revision: number; policyStatus: string; expires: number } | undefined
+  // Scope the fast conditional reply to the exact frozen ledger and focus
+  // that produced it. The background pass still checks host context, clocks,
+  // policy and hooks. A push or explicit refresh always sees the new frame.
+  let remoteFrame: {
+    state: FactoryState; focus: number; locale: Locale; etag: string; expires: number; checking?: boolean
+  } | undefined
+  async function snapshot(input: Input, background = false): Promise<unknown> {
+    const scoped = input.view === 'map' || input.view === 'loop' || input.view === 'config'
+    const configView = !scoped || input.view === 'config'
+    const started = Date.now()
+    const deadline = configView ? undefined : started + 73
+    const forceRuntime = input.refreshRuntime === true || input.refresh === true
+    const refreshItems = input.refreshItems === true || forceRuntime
     if (input.demoMode === true && !demo) {
       check(!activeWrites && !bootstrapping, '正在保存，请稍后再进入演示')
       demo = demoState(Date.now(), locale)
     }
-    const [selection, agents] = await Promise.all([
-      syncFocus({ snapshot: true, refresh: input.refreshGithub === true }),
-      orca.host.call('agents.list').catch(() => null)
+    const frame = remoteFrame
+    if (!background && !configView && !demo && !activeWrites && !pendingCreate && !refreshItems &&
+        !input.refreshGithub && !input.refreshBootstrap && !input.botId && frame &&
+        frame.etag === input.ifNoneMatch && frame.focus === focusRevision && frame.locale === locale &&
+        frame.expires <= started && frame.state === current()) {
+      const hit = { unchanged: true, etag: frame.etag, revalidating: true }
+      if (frame.checking) return hit
+      frame.checking = true
+      void snapshot(input, true).then(reply => {
+        if (reply && typeof reply === 'object' && !('unchanged' in reply)) revalidated()
+      }).catch(revalidated).finally(() => { frame.checking = false })
+      return hit
+    }
+    // A frame already running in the background can await all expired reads,
+    // compare the aggregate ETag once and publish a single coherent result.
+    const swr = background || refreshItems ? undefined : revalidated
+    const directoryRead = !demo ? bots(forceRuntime, swr) : undefined
+    // On the first local frame the installed board is already known. Overlap
+    // its directory-verified inventory with the host focus and agent probes.
+    const initial = !demo && !configView && !refreshItems && !homeLookup && current().config.attachedBot
+    const [selection, agents, early] = await Promise.all([
+      syncFocus({ snapshot: true, refresh: forceRuntime, directoryRead }),
+      orca.host.call('agents.list').catch(() => null),
+      initial && !initial.environment ? directoryRead?.then(directory => {
+        if (!disposed && !demo && !directory.stale && current().config.attachedBot === initial)
+          return { directory, read: botWork(initial, directory, false, deadline) }
+      }) : undefined
     ])
-    if (!selection || selection.focus !== focusRevision) return snapshot(input)
+    if (!selection || selection.focus !== focusRevision) return background ? undefined : snapshot(input)
     const { focus, spaces, directory, focusedBot } = selection
+    if (background && (disposed || frame?.focus !== focus || frame.locale !== locale)) {
+      revalidated()
+      return
+    }
     const source = file
     const activeDemo = demo
-    let state = current()
+    const ledgerState = current()
+    let state = ledgerState
     const attached = state.config.attachedBot
     const env = attached?.environment
     const host =
@@ -818,22 +946,28 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
     const selected =
       input.botId ??
       (focusedBot && !focusedBot.attached ? focusedBot.id : (attached?.botId ?? choices[0]?.id))
+    // Use the newly resolved attachment, including immediately after observe → workflow.
+    const includeGithub = !scoped || (configView && (input.includeGithub === true || input.refreshGithub === true) &&
+      (demo || (attached?.mode === 'workflow' && selected === attached.botId)))
     const activeHook = demo
       ? Promise.resolve(false)
       : orca.secrets.get(hookKey(attached)).then(url => !!url && !!webhookUrl(url)).catch(() => false)
     const [bootstrap, hook, botData, githubStatus, live] = await Promise.all([
-      !demo && safeBotId(selected)
+      configView && !demo && safeBotId(selected)
         ? bootstrapStatus(
             selected,
             directory,
-            input.refreshGithub === true,
+            input.refreshBootstrap === true,
             input.repoPath,
             selected === attached?.botId ? activeHook : undefined
           )
         : null,
       activeHook,
-      !demo && attached && !env ? botWork(attached, directory) : null,
-      demo || input.demoMode === true
+      !demo && attached && !env
+        ? early?.directory === directory && initial === attached
+          ? early.read : botWork(attached, directory, refreshItems, deadline)
+        : null,
+      !includeGithub ? undefined : demo || input.demoMode === true
         ? demoGithubStatus
         : attached && (host || bot)
           ? (host ?? deps)
@@ -845,21 +979,22 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
               )
               .catch(() => unavailable)
           : attached ? unavailable : null,
-      host?.read(input.refreshGithub === true)
+      host?.read(forceRuntime, refreshItems, swr)
     ])
-    if (source !== file || activeDemo !== demo || focus !== focusRevision) return snapshot(input)
+    if (background && (disposed || frame?.locale !== locale)) return
+    if (source !== file || activeDemo !== demo || focus !== focusRevision) return background ? undefined : snapshot(input)
     const runtime = env
       ? (live?.runtime ?? { items: [], workers: [], stale: true })
       : (botData?.runtime ?? null)
     const folder = attached && !env && bot ? botFolder(attached, home) : undefined
     const terminals = demo || env ? [] : (agents?.agents ?? [])
-    if (runtime && current().revision !== state.revision) return snapshot(input)
+    if (runtime && current().revision !== state.revision) return background ? undefined : snapshot(input)
     if (env) {
       const projected = projectLedger(state, live?.ledger.value ?? [], env, locale)
       if (
         attached?.mode === 'workflow' &&
         live &&
-        !live.ledger.stale &&
+        !live.ledger.stale && !live.ledger.revalidating && !directory.revalidating &&
         projected.pending.length !== (state.pending?.length ?? 0)
       ) {
         try {
@@ -878,7 +1013,7 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
       state = projected
     }
     const anomalies = await diagnostics(state, spaces, runtime)
-    if (source !== file || activeDemo !== demo || focus !== focusRevision) return snapshot(input)
+    if (source !== file || activeDemo !== demo || focus !== focusRevision) return background ? undefined : snapshot(input)
     const capacity = concurrency(state, runtime?.stale ? [] : runtime?.workers)
     if (!env && runtime) state = projectLocalQuestions(state, runtime.items)
     const liveBotWork = env ? { items: [], workers: [], stale: runtime?.stale }
@@ -888,45 +1023,70 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
     if ((attached && !demo) || input.demoMode === true) {
       if (!demo) projectedCounts = { source, revision: state.revision, counts }
       await updateBar(counts)
-      if (source !== file || activeDemo !== demo || focus !== focusRevision) return snapshot(input)
+      if (source !== file || activeDemo !== demo || focus !== focusRevision) return background ? undefined : snapshot(input)
     }
     const { workspaces, orders } = associate(
       state,
       demo ? demoSpaces : env ? (live?.spaces ?? []) : (spaces?.workspaces ?? []),
       locale
     )
-    const create = pendingCreate
-    pendingCreate = false
-    return {
+    const threads = roleThreads(state, { orders, workspaces }, terminals, runtime,
+      botData?.homeChat ?? null, folder, !!demo, locale)
+    const allThreads = Object.values(threads).flat()
+    if (!demo && attached && (host || bot) && !runtime?.stale) {
+      const scope = JSON.stringify([attached.botId, env])
+      for (const t of allThreads) {
+        if (t.kind !== 'worker' || t.state !== 'working' || !t.dispatchId) continue
+        const detail = activity(scope, t.dispatchId, host ? host.queryActivity : deps.queryCli)
+        if (detail) Object.assign(t, detail, { startedAt: t.startedAt ?? detail.startedAt })
+      }
+    }
+    const create = !background && pendingCreate
+    if (create) pendingCreate = false
+    const { visible, archived, mergedTotal } = boardOrders(state, orders, scoped)
+    const archiveToken = archived.length ? digest(archived) : undefined
+    archive = archiveToken ? {
+      source, revision: state.revision, demo: !!demo, focus, locale, token: archiveToken, orders: archived
+    } : undefined
+    const linked = new Set(orders.map(o => o.worktree?.workspaceId ?? o.worktreeId))
+    const listed = workspaces.filter(w => env || w.active || w.managed || linked.has(w.id))
+    if (bootstrap && bootstrap.botId === attached?.botId && !demo)
+      readiness = { source, revision: state.revision, policyStatus: bootstrap.automation.policyStatus,
+        expires: Date.now() + 15_000 }
+    const summary = !demo && attached ? {
+      workflowBound: attached.mode === 'workflow',
+      policyStatus: readiness?.source === source && readiness.revision === state.revision &&
+        readiness.expires > Date.now() ? readiness.policyStatus : null
+    } : null
+    const result = {
       locale,
       config: state.config,
       revision: state.revision,
       stateFile: file,
-      orders,
+      orders: visible,
+      mergedTotal,
+      mergedTruncated: !!archiveToken,
+      archiveToken,
       mergeQueue: state.mergeQueue,
       demo: !!demo,
       create,
       stats: counts,
       anomalies,
-      concurrency: capacity,
+      concurrency: { ...capacity, runningWorkers: runningWorkers(allThreads) },
       liveBotWork,
       webhookConfigured: hook,
-      githubStatus,
-      bootstrap,
-      workspaces,
-      guide: attached && !env ? botGuide(attached, source, home, folder ?? null, locale) : null,
+      githubStatus: scoped && githubStatus?.repoEntries &&
+        githubStatus.repoCandidates.length === githubStatus.repoEntries.length &&
+        githubStatus.repoEntries.every((entry, i) => entry.nameWithOwner === githubStatus.repoCandidates[i])
+        ? { ...githubStatus, repoCandidates: undefined } : githubStatus,
+      bootstrap: configView ? bootstrap : summary,
+      workspaces: scoped && env ? listed.map(({ id, name, branch, hostId, status }) =>
+        ({ id, name, branch, hostId, status: { state: status?.state } })) : listed,
+      guide: configView && attached && !env ? botGuide(attached, source, home, folder ?? null, locale) : null,
       agents: terminals,
-      roleThreads: roleThreads(
-        state,
-        { orders, workspaces },
-        terminals,
-        runtime,
-        botData?.homeChat ?? null,
-        folder,
-        !!demo,
-        locale
-      ),
-      bots: demo ? [] : choices,
+      roleThreads: threads,
+      bots: configView ? (demo ? [] : choices) : focusedBot && !focusedBot.attached
+        ? choices.filter(b => b.id === focusedBot.id) : undefined,
       focusRevision,
       focusedBot,
       focusProbe: {
@@ -941,6 +1101,19 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
         ? !!runtime?.stale
         : !demo && (!spaces || !agents || !!spaces.truncated || !!spaces.statusTruncated)
     }
+    const etag = digest(scoped && env ? result : {
+      ...result,
+      workspaces: listed.map(w => w.active || !w.status ? w :
+        { ...w, status: { ...w.status, lastActivityAt: undefined } })
+    })
+    remoteFrame = env && !configView && !demo
+      ? { state: ledgerState, focus, locale, etag, expires: started + 4800 }
+      : undefined
+    // The transport hint must not invalidate the content ETag.
+    const syncing = directory.revalidating || runtime?.revalidating || botData?.revalidating
+    const hint = syncing ? { revalidating: true } : {}
+    return !create && input.ifNoneMatch === etag
+      ? { unchanged: true, etag, ...hint } : { ...result, etag, ...hint }
   }
 
   let projectedCounts: { source: string; revision: number; counts: ReturnType<typeof stats> } | undefined
@@ -955,7 +1128,7 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
       })
       .catch(() => {})
   }
-  async function publish(notify = true) {
+  async function publish(notify = true, workspace = false) {
     try {
       const state = current()
       const counts =
@@ -963,7 +1136,11 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
           ? projectedCounts.counts
           : stats(state.orders)
       const { needsYou } = counts
-      orca.panels.post('factory.updated', { revision: state.revision, demo: !!demo, ...counts })
+      const target = workspace && !demo && followed === state.config.attachedBot?.botId
+        ? state.config.attachedBot : null
+      orca.panels.post('factory.updated', { revision: state.revision, demo: !!demo, ...counts,
+        ...(workspace && { workspace: true }),
+        ...(target && { botId: target.botId, environment: target.environment ?? null }) })
       const increased = needsYou > lastNeeds
       lastNeeds = needsYou
       await updateBar(counts)
@@ -978,14 +1155,33 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
     }
   }
   const onChange = () => {
-    if (!demo) void publish()
+    if (!disposed && !demo) void publish()
   }
-  const watch = () => watchFile(file, { interval: 1200, persistent: false }, onChange)
+  function watchLedger(path: string) {
+    const fallback = () => {
+      watchFile(path, { interval: 1200, persistent: false }, onChange)
+      return () => unwatchFile(path, onChange)
+    }
+    try {
+      const watcher = watch(dirname(path), { persistent: false }, (_, name) => {
+        if (name === basename(path) && !disposed && path === file) onChange()
+      })
+      let close = () => watcher.close()
+      watcher.once('error', () => {
+        watcher.close()
+        if (!disposed && path === file) close = fallback()
+      })
+      return () => close()
+    } catch {
+      return fallback()
+    }
+  }
+  let stopWatching = watchLedger(file)
   function switchFile(path: string) {
     if (path === file) return
-    unwatchFile(file, onChange)
+    stopWatching()
     file = path
-    watch()
+    stopWatching = watchLedger(file)
   }
   // Serialize persisted switches. If a newer event arrives during settings.set,
   // restore the previous value before the next switch and never expose the stale file.
@@ -1009,10 +1205,12 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
   async function syncFocus({
     eventRevision,
     refresh,
+    directoryRead,
     snapshot
   }: {
     eventRevision?: number
     refresh?: boolean
+    directoryRead?: Promise<Directory>
     snapshot?: boolean
   } = {}) {
     const revision = eventRevision ?? focusRevision
@@ -1038,7 +1236,7 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
       ((newContext || eventRevision !== undefined) && (space?.kind === 'folder' || unlisted))
     const directory =
       !demo && (snapshot || unlisted || rows.some((w) => w.kind === 'folder'))
-        ? await bots(refresh || entering)
+        ? await (directoryRead && (!entering || refresh) ? directoryRead : bots(refresh || entering))
         : { value: [], stale: false }
     if (revision !== focusRevision) return
     if (eventRevision === undefined) {
@@ -1074,7 +1272,6 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
     }
     return { spaces, directory, focus, focusedBot }
   }
-  watch()
   const subscription = orca.settings.onDidChange(async ({ key }) => {
     if (key !== 'stateFile' || writingSetting) return
     try {
@@ -1088,7 +1285,6 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
     }
   })
 
-  let activeWrites = 0
   async function changeLocale(next: Locale) {
     const changed = locale !== next
     if (!changed && storedLocale === next) return savingLocale
@@ -1112,7 +1308,7 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
         const { locale: requestedLocale, ...data } = (input ?? {}) as Input
         if (requestedLocale !== undefined) await changeLocale(normalizeLocale(requestedLocale))
         if (data.demoMode === true || (data.demo === true && !demo))
-          check(['snapshot', 'bots', 'models', 'demo.clear'].includes(name), '演示期间禁止写入真实数据')
+          check(['snapshot', 'remoteSkill.read', 'bots', 'models', 'demo.clear'].includes(name), '演示期间禁止写入真实数据')
         if (
           data.environment !== undefined &&
           !['bot.bootstrap.status', 'bot.bootstrap', 'bot.attach'].includes(name)
@@ -1121,6 +1317,10 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
         }
         const writing = ![
           'snapshot',
+          'remoteSkill.read',
+          'orders.archive',
+          'bot.repos',
+          'github.merges',
           'bots',
           'models',
           'bot.bootstrap.status',
@@ -1129,7 +1329,10 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
         ].includes(name)
         if (writing) activeWrites++
         try {
-          return jsonReply(await fn(data))
+          const result = await fn(data)
+          if (name === 'snapshot' && result && typeof result === 'object' && 'unchanged' in result)
+            return result as JsonValue
+          return jsonReply(result)
         } finally {
           if (writing) activeWrites--
         }
@@ -1151,7 +1354,7 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
   }
   async function guardFocus(input: Input) {
     if (input.focusRevision === undefined) return
-    const selection = await syncFocus()
+    const selection = await syncFocus({ refresh: true })
     check(
       selection?.spaces && !selection.directory.stale && input.focusRevision === focusRevision,
       '工作区已切换，请刷新后确认目标'
@@ -1180,13 +1383,12 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
       let title = remoteText(event.title, 240)
       check(title, '请填写任务标题')
       if (input.repoId) {
-        const status = await host.inspectBotBootstrap(bot.botId, false, false, home, undefined, true)
-        const repo = status.repoCandidates.find((r) => r.id === input.repoId)
+        const candidates = await host.freshRepos()
+        const repo = candidates.find((r) => r.id === input.repoId)
         check(
-          !status.reposStale &&
-            repo &&
+          repo &&
             /^[\p{L}\p{N}._ -]{1,80}$/u.test(repo.name) &&
-            status.repoCandidates.filter((r) => r.name === repo.name).length === 1,
+            candidates.filter((r) => r.name === repo.name).length === 1,
           '请选择唯一且有效的远端仓库'
         )
         title = remoteText('[' + repo.name + '] ' + title, 240)
@@ -1201,9 +1403,9 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
         highRisk: order.highRisk
       }
     } else {
-      const items = await host.items(true)
-      check(!items.stale, '无法核验远端工单，请刷新后再试')
-      const live = projectLedger(before, items.value, bot.environment)
+      const items = await host.freshItems().catch(() => null)
+      check(items, '无法核验远端工单，请刷新后再试')
+      const live = projectLedger(before, items, bot.environment)
       if (!event) {
         check(
           retry &&
@@ -1262,6 +1464,45 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
     return { id: event.id }
   }
   handle('snapshot', snapshot)
+  handle('remoteSkill.read', readRemoteSkill)
+  handle('bot.repos', async input => {
+    guard(input)
+    const bot = current().config.attachedBot
+    check(!demo && bot?.environment, '远端主机不可用，请刷新')
+    const host = verifiedRemote(bot, await bots())
+    const repos = await host.repoChoices()
+    guard(input)
+    return { repos }
+  })
+  handle('orders.archive', input => {
+    guard(input)
+    check(!demo && archive && !archive.demo && archive.source === file &&
+      archive.revision === input.revision && archive.focus === focusRevision &&
+      archive.locale === locale && archive.token === input.archiveToken, '数据已切换或 revision 冲突，请刷新后重试')
+    const offset = input.offset ?? 0
+    const limit = input.limit ?? archive.orders.length
+    check(typeof offset === 'number' && Number.isSafeInteger(offset) && offset >= 0 &&
+      typeof limit === 'number' && Number.isSafeInteger(limit) && limit > 0, '请求格式无效')
+    return { orders: archive.orders.slice(offset, offset + limit), total: archive.orders.length }
+  })
+  let prCache: { repo: string; read: ReturnType<typeof cached<number[]>> } | undefined
+  handle('github.merges', async input => {
+    guard(input)
+    const repo = current().config.githubIntake?.repo
+    check(validPrRepo(repo) && repo === input.repo, '请填写有效的 GitHub 仓库 owner/repo')
+    if (demo) {
+      const now = Date.now()
+      const times = [0, 1, 3, 7, 24, 25, 62, 95, 121, 160, 206, 380, 529, 752, 986]
+        .map(hours => now - hours * 3600000)
+      return { prMergeWindows: deliveryWindows(times, now) }
+    }
+    if (prCache?.repo !== repo) {
+      prCache = { repo, read: cached(() => deps.listMergedPrTimes(repo), [], 90_000) }
+    }
+    const result = await prCache.read(input.refresh === true)
+    guard(input)
+    return { prMergeWindows: result.stale ? null : deliveryWindows(result.value) }
+  })
   handle('bots', async (input) => {
     if (demo || input.demoMode === true) return { bots: [], stale: false }
     const result = await bots(input.refresh === true)
@@ -1294,13 +1535,13 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
       await guardFocus(input)
       if (input.sourceFile !== undefined) guard(input)
       const target = host ? remoteTarget(botId, home) : bootstrapTarget(botId, home).target
-      const { revision } = readState(target)
+      const { revision } = readState(target, 'fresh')
       check(
         expectedRevision === undefined || expectedRevision === revision,
         '目标工单库 revision 冲突，请刷新'
       )
       // A fresh preset should only use advertised effort levels. Preserve all later user choices.
-      const catalog = host && revision === 0 ? await host.models() : null
+      const catalog = host && revision === 0 ? await host.freshModels().catch(() => null) : null
       if (catalog) {
         await guardFocus(input)
         if (input.sourceFile !== undefined) guard(input)
@@ -1321,10 +1562,10 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
           },
           []
         )
-        if (catalog && !catalog.stale) {
+        if (catalog) {
           for (const role of ['planner', 'developer', 'reviewer', 'acceptance'] as const) {
             const current = config.roles[role]
-            const candidates = catalog.value.filter((m) => m.agent === current.agent)
+            const candidates = catalog.filter((m) => m.agent === current.agent)
             const live =
               candidates.find((m) => m.model === current.model) ??
               (candidates.length === 1 ? candidates[0] : null)
@@ -1384,7 +1625,7 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
     await guardFocus(input)
     guard(input)
     const target = bot.environment ? remoteTarget(bot.id, home) : botStatePath(bot.id, home)
-    const other = readState(target)
+    const other = readState(target, 'fresh')
     const previous = other.config.attachedBot
     check(!previous || previous.botId === bot.id, '此工单库已绑定其他 Bot')
     const attachedBot: BotBinding = {
@@ -1460,7 +1701,7 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
     check(!intake.enabled || status.connected === true, '当前 Bot 尚未连接 GitHub')
     guard(input)
     check(!demo && source === file, '工单库已切换，请刷新后重试')
-    const folder = attachedBot.environment ? undefined : botFolder(attachedBot, home)
+    const folder = attachedBot.environment ? undefined : botFolder(attachedBot, home, true)
     const skillPath = folder
       ? botGuide(attachedBot, source, home, folder).target
       : 'skills/relaypod-scheduler/SKILL.md'
@@ -1486,7 +1727,7 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
   handle('config.save', async (input) => {
     const catalog =
       input.config && typeof input.config === 'object' && 'roles' in input.config
-        ? (await getModels()).models
+        ? (await getModels(true)).models
         : []
     guard(input)
     const target = input.stateFile === undefined ? file : statePath(String(input.stateFile))
@@ -1494,7 +1735,7 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
       changeConfig(s, configure(s.config, input.config as ConfigPatch, catalog))
     if (target !== file) {
       check(!demo, '演示期间不能切换工单库')
-      const other = readState(target)
+      const other = readState(target, 'fresh')
       // Existing projects keep their own configuration. Never overwrite another project's settings.
       if (
         other.revision === 0 &&
@@ -1558,7 +1799,7 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
     const env = bot.environment ?? null
     check(target && target.environment === env && target.name === bot.name &&
       (!env || (validEnvironment(env) && input.environment === env)), '无法确认 Worker 正在运行')
-    const runtime = env ? (await verifiedRemote(bot, directory).read(true)).runtime
+    const runtime = env ? { workers: await verifiedRemote(bot, directory).freshWorkers().catch(() => []), stale: false }
       : await deps.loadBotRuntime(target.name, target.id, true)
     check(!runtime.stale && runtime.workers.some(w => w.dispatchId === dispatchId &&
       ['working', 'running', 'active'].includes(w.state)), '无法确认 Worker 正在运行')
@@ -1574,7 +1815,7 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
     const state = current()
     const bot = state.config.attachedBot
     check(!bot?.environment && field(id) && (kind === 'stale_dispatch' || kind === 'missing_worktree') &&
-      (action === 'planned' || action === 'needs-you'), '异常已变化，请刷新后重试')
+      (action === 'planned' || action === 'needs-you' || action === 'complete' || action === 'cancel'), '异常已变化，请刷新后重试')
     check(expectedRevision === state.revision && (input.sourceFile === undefined || input.sourceFile === file),
       '数据已切换或 revision 冲突，请刷新后重试')
     const selection = await syncFocus({ snapshot: true, refresh: true })
@@ -1798,10 +2039,10 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
       } else {
         const local = localBot(bot, directory)
         check(local, stale)
-        const runtime = await deps.loadBotRuntime(local.name, botId, true).catch(() => null)
-        const items = runtime?.items.filter(i => i.number === itemNumber)
-        check(!runtime?.stale && items?.length === 1 && items[0].status === 'needs_you', stale)
-        question = items[0].nativeQuestion
+        const rows = await listBotItems(deps.queryCli, botId, local.name).catch(() => [])
+        const items = rows.filter(r => (r as { number?: number } | null)?.number === itemNumber)
+        check(items.length === 1, stale)
+        question = projectItem(items[0], 'local')?.nativeQuestion
       }
       check(question?.eventId === questionEventId && question.itemNumber === itemNumber, stale)
       const command = answerCommand(question, answers)
@@ -1861,15 +2102,23 @@ export async function install(orca: OrcaWorkerApi, deps: typeof services, home?:
     const previous = focusRevision
     setFocus(normalizeContext(context), 'event')
     if (!demo && previous !== focusRevision) await syncFocus({ eventRevision: focusRevision })
-    await publish(false)
+    await publish(false, true)
   })
   // Subscribing also sends the initial workspace.changed. Retry if that delivery
   // superseded the first list read before startup finished.
   if (!(await syncFocus())) await syncFocus()
   await publish(false)
+  // Yield to an immediate demo snapshot. A cold live read joins this same flight.
+  const warmup = setTimeout(() => {
+    if (!disposed && !demo) void bots().catch(() => {})
+  }, 0)
   return () => {
+    clearTimeout(warmup)
+    clearTimeout(syncTimer)
     homeLookup = undefined
-    unwatchFile(file, onChange)
+    disposed = true
+    clearTimeout(progressTimer)
+    stopWatching()
     subscription.dispose()
   }
 }

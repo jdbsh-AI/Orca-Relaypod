@@ -54,6 +54,8 @@ const messages = {
   guideTarget: ["Skill 目标路径：", "Skill destination · ", "Skill の配置先："],
   guideFiles: ["不修改 SOUL.md 或 MEMORY.md。", "Leave SOUL.md and MEMORY.md unchanged.", "SOUL.md と MEMORY.md は変更しません。"],
   guideObserve: ["只读观测，无需安装 Skill 或设置 Webhook。", "Read-only mode needs no Skill or webhook.", "閲覧のみの場合、Skill や Webhook の設定は不要です。"],
+  guideWake: ["Orca 不会在 Bot 聊天里发送 Webhook 地址。打开 Orca 顶部「自动化（Automations）」全局列表，无需切换主机。搜索「{rule}」，核对 Bot · {bot} 和主机：{host}，打开详情点 Copy URL，粘贴到下方并加密保存。", "Orca won’t send the webhook URL in Bot chat. Open Automations at the top of Orca. The list covers all hosts. Search for “{rule}”, check Bot · {bot} and Host · {host}, then open the rule and click Copy URL. Paste below and save securely.", "Orca は Bot チャットに Webhook URL を送りません。上部の「自動化（Automations）」は全ホスト共通です。ホストを切り替えずに「{rule}」を検索し、Bot · {bot} とホスト · {host} を確認してください。詳細で Copy URL を押し、下に貼り付けて暗号化保存します。"],
+  localHost: ["本地", "Local", "ローカル"],
   guideWorkflow: ["经授权仅复制项目 skills/relaypod-scheduler/SKILL.md 到目标路径，已有文件请先核对。在该 Bot 的协调聊天指定项目根目录与上述工单库。将该 Bot 已有的 Webhook URL 在配置页加密保存，测试可能唤醒 Bot。", "With permission, copy only skills/relaypod-scheduler/SKILL.md to the destination. Check any existing file first. In the Bot’s coordinator chat, specify the project root and task store above. Save the Bot’s existing webhook URL securely in Config. Testing may wake the Bot.", "許可を得て、既存ファイルを確認してから skills/relaypod-scheduler/SKILL.md のみを配置先にコピーします。Bot の調整チャットでプロジェクトルートと上記の台帳を指定し、設定画面で既存の Webhook URL を暗号化保存します。テストで Bot が起動する場合があります。"],
   remoteQuestion: ["如何处理这项任务？", "What should happen next?", "このタスクをどうしますか？"],
   approve: ["批准", "Approve", "承認"],

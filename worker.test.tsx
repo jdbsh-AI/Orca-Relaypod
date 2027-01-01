@@ -126,6 +126,7 @@ async function setup(
     offline: false,
     failWrite: false,
     probes: 0,
+    prReads: 0,
     rows: [] as { id: string; name: string; enabled: boolean; bot: { botId: string } }[],
     writes: [] as string[][]
   }
@@ -165,12 +166,18 @@ async function setup(
   }
   async function queryCli(args: string[]) {
     bootstrap.calls.push(args)
+    if (args[0] === 'bot' && args[1] === 'item') return { ok: true,
+      result: { botId: args[4], items: runtime.items.map(i => ({ ...i, question: i.nativeQuestion })) } }
+    if (args[1] === 'worker-show') return { result: { worker: {
+      dispatchId: args[3], progressNote: 'Building', lastActivityAt: Date.now()
+    } } }
     if (args[1] === 'send') return { ok: true, result: { messageId: 'msg_42', private: 'omit' } }
     if (bootstrap.fail === args[1]) throw new Error('private error')
     if (args[0] === 'repo') return { result: { repos: [{ id: 'local', path: dir }] } }
     if (args[0] === 'webhooks') return { result: { hooks: bootstrap.hooks } }
     if (args[1] === 'list') {
-      const create = bootstrap.calls.find(a => a[1] === 'create')!
+      const create = bootstrap.calls.find(a => a[1] === 'create')
+      if (!create) return { result: { automations: [] } }
       return { result: { automations: [{ id: 'automation', botId: 'bot-a',
         on: create[create.indexOf('--on') + 1], prompt: create[create.indexOf('--prompt') + 1] }] } }
     }
@@ -222,6 +229,11 @@ async function setup(
           {
             ...bridge,
             listGhRepos: async () => [],
+            listMergedPrTimes: async () => {
+              github.prReads++
+              if (github.offline) throw Error('private stderr')
+              return [Date.now()]
+            },
             queryCli,
             loadBotHomeSession: async () => navigation.home,
             inspectWorkerHandle: async (id) => {
@@ -242,9 +254,9 @@ async function setup(
               return models
             },
             loadBots: async () => directory,
-            loadBotRuntime: async (name, id) => {
+            loadBotRuntime: async (name, id, refresh) => {
               assert.ok(id)
-              runtimeCalls.push([name, id])
+              runtimeCalls.push([name, id, ...(refresh ? ['refresh'] : [])])
               await timing.wait
               return runtime
             },
@@ -268,7 +280,7 @@ async function setup(
   const snapshot = async () =>
     (await request('snapshot')) as unknown as {
       anomalies: { orderId: string; kind: string }[]
-      concurrency: { active: number; limit: number; available: number }
+      concurrency: { runningWorkers: number; active: number; limit: number; available: number }
       locale: string
       demo: boolean
       revision: number
@@ -300,7 +312,7 @@ async function setup(
       roleThreads: ReturnType<typeof worker.roleThreads>
       liveBotWork: BotRuntime | null
       config: ReturnType<typeof defaultConfig>
-      stats: { needsYou: number }
+      stats: { needsYou: number; running: number; merged: number }
       create: boolean
     }
   return {
@@ -509,6 +521,7 @@ test('last known public model metadata survives a provider outage', async () => 
       default: async (orca: OrcaWorkerApi) => {
         stop = await worker.install(orca, {
           listGhRepos: async () => [],
+          listMergedPrTimes: async () => [],
           queryCli: async () => {
             throw Error('not expected')
           },
@@ -1510,6 +1523,7 @@ for (const preset of ['semi-auto', 'auto'] as const) {
       const target = botStatePath(botId, dir)
       const initial = await request('bot.bootstrap.status', { botId })
       assertJson(initial)
+      assert.equal((initial as unknown as BotBootstrap).automation.policyStatus, 'missing')
       assert.equal((initial as unknown as BotBootstrap).skillStatus, 'missing', JSON.stringify(initial))
       assert.equal(existsSync(target), false)
       assert.equal(existsSync(skill), false)
@@ -1528,12 +1542,13 @@ for (const preset of ['semi-auto', 'auto'] as const) {
       })
       const template = readFileSync(new URL('./skills/relaypod-scheduler/SKILL.md', import.meta.url))
       assert.deepEqual(readFileSync(skill), template)
-      const prompt = bootstrap.calls[2].at(-2)!
+      const prompt = bootstrap.calls[3].at(-2)!
       assert.match(prompt, /source=relaypod.*intent=answer.*item show.*needs_you.*question.eventId.*in-progress.*--expected-version/)
       assert.ok(prompt.includes('skills/relaypod-scheduler/SKILL.md'))
       assert.ok(prompt.includes('node ' + cliArgument + ' --bot bot-a mise --json'))
       assert.deepEqual(bootstrap.calls, [
         ['webhooks', 'list', '--bot', botId, '--json'],
+        ['automations', 'list', '--json'],
         ['automations', 'trigger-options', '--bot', botId, '--json'],
         [
           'automations',
@@ -1563,6 +1578,7 @@ for (const preset of ['semi-auto', 'auto'] as const) {
       assert.deepEqual(data.bootstrap?.automation, {
         exists: true,
         automationId: 'automation',
+        policyStatus: 'current',
         hookId: 'hook',
         state: 'active'
       })
@@ -1699,6 +1715,7 @@ test('bootstrap reuses an Orca 1.4.327 wake rule after the owner renames it', ()
     assert.deepEqual((await snapshot()).bootstrap?.automation, {
       exists: true,
       automationId: 'existing',
+      policyStatus: 'outdated',
       hookId: 'original',
       state: 'active'
     })
@@ -1706,10 +1723,8 @@ test('bootstrap reuses an Orca 1.4.327 wake rule after the owner renames it', ()
     assertJson(result)
     assert.equal((result as { automationAction: string }).automationAction, 'reused')
     assert.equal(bootstrap.hooks.length, 1)
-    assert.equal(
-      bootstrap.calls.some((args) => args[0] === 'automations'),
-      false
-    )
+    assert.deepEqual(bootstrap.calls.filter(args => args[0] === 'automations'),
+      [['automations', 'list', '--json']])
   }))
 
 test('both bootstrap RPC read paths refuse unregistered directories before spawning Git', () =>
@@ -2207,7 +2222,7 @@ test('reconcile revalidates inventories and revision, keeps audit evidence and n
     updateState(stateFile, 2, s => transition(s, { ...meta, type: 'start', dispatchId: 'ctx_dev', worktreeId: '/missing' }))
     const initial = readFileSync(stateFile, 'utf8')
     const view = await snapshot()
-    assert.deepEqual(view.concurrency, { limit: 2, active: 1, available: 1 })
+    assert.deepEqual(view.concurrency, { runningWorkers: 1, limit: 2, active: 1, available: 1 })
     assert.deepEqual(view.anomalies, [
       { orderId: 'one', kind: 'stale_dispatch' }, { orderId: 'one', kind: 'missing_worktree' }
     ])
@@ -2251,7 +2266,7 @@ test('configuration RPC accepts bounded integers only, including zero retries', 
     await request('config.save', { ...guard, config: { maxConcurrency: 6, maxAutoRetries: 0 } })
     const view = await snapshot()
     assert.equal(view.config.maxAutoRetries, 0)
-    assert.deepEqual(view.concurrency, { limit: 6, active: 0, available: 6 })
+    assert.deepEqual(view.concurrency, { runningWorkers: 1, limit: 6, active: 0, available: 6 })
   }))
 
 test('local questions use the Bot key, share status counts and refuse observe, demo and stale answers', () =>
@@ -2280,11 +2295,16 @@ test('local questions use the Bot key, share status counts and refuse observe, d
         continue
       }
       await request('webhook.save', { url: 'https://example.test/hook' })
+      runtime.stale = true // a work-list outage cannot invalidate a fresh Item read
+      await request('snapshot', { refreshItems: true })
+      assert.equal(runtimeCalls.at(-1)?.[2], 'refresh')
+      const beforeAnswer = runtimeCalls.length
       await assert.rejects(request('item.answer', { ...input, questionEventId: 'e36' }))
       assert.deepEqual(await request('item.answer', input), { sent: true })
+      assert.equal(runtimeCalls.length, beforeAnswer)
     }
     const previous = [bootstrap.calls.length, runtimeCalls.length, calls.length]
-    await request('snapshot', { demoMode: true })
+    await request('snapshot', { demoMode: true, refreshItems: true })
     await request('bots', { refresh: true })
     await request('models', { refresh: true })
     await assert.rejects(request('item.answer', { demoMode: true }))
@@ -2312,4 +2332,121 @@ test('slow local inventory finishes after the initial snapshot and requests a fr
       clearTimeout(timeout)
       resume()
     }
+  }))
+
+test('Map counts live worker threads independently of reservations, Item projection and owner closure', () =>
+  fixture(async ({ request, snapshot, runtime, host, bootstrap }) => {
+    host.respond('agents.list', { agents: [] })
+    await request('bot.attach', { demo: false, revision: 0, botId: 'bot-a', mode: 'workflow' })
+    const { stateFile } = await snapshot()
+    let revision = 1
+    for (const id of ['old1', 'old2']) {
+      const meta = { id, at: '2026-12-30' }
+      updateState(stateFile, revision++, s => transition(s, { ...meta, type: 'add', title: id }))
+      updateState(stateFile, revision++, s => transition(s, { ...meta, type: 'start', dispatchId: 'ctx_' + id }))
+    }
+    const before = readFileSync(stateFile, 'utf8')
+    runtime.items.push(...['in_progress', 'waiting', 'done', 'done'].map((status, i) =>
+      ({ status, number: Math.min(i + 1, 3), title: 'Item', dispatchIds: [], updatedAt: Date.now() })))
+    const view = await snapshot()
+    assert.deepEqual(view.concurrency, { active: 2, runningWorkers: 0, limit: 2, available: 0 })
+    assert.equal(view.stats.running, 4)
+    assert.equal(view.stats.merged, 1)
+    assert.deepEqual(view.liveBotWork?.items, [])
+    runtime.workers.push({ id: 'job', dispatchId: 'ctx_new', workspace: null, agent: null,
+      title: 'Develop', state: 'working', startedAt: Date.now() - 720000 })
+    assert.equal((await snapshot()).concurrency.runningWorkers, 1)
+    assert.equal((await snapshot()).roleThreads.developer[0].progressNote, 'Building')
+    assert.equal(bootstrap.calls.filter(args => args[1] === 'worker-show').length, 1)
+    assert.equal(readFileSync(stateFile, 'utf8'), before)
+    runtime.workers.length = 0
+    for (const [id, action] of [['old1', 'complete'], ['old2', 'cancel']]) {
+      const input = { id, action, expectedRevision: revision++, kind: 'stale_dispatch' }
+      await assert.rejects(request('order.reconcile', { ...input, demoMode: true }))
+      await request('order.reconcile', input)
+      await assert.rejects(request('order.reconcile', input))
+    }
+    assert.equal((await snapshot()).concurrency.available, 2)
+    assert.deepEqual(readState(stateFile).orders.map(o => o.stage), ['merged', 'canceled'])
+  }))
+
+test('PR stats only use the bound repo, share reads, handle failure privately and stay simulated in demo', () =>
+  fixture(async ({ request, snapshot, github, file }) => {
+    updateState(file, 0, s => ({ ...s, revision: 1, config: { ...s.config, githubIntake: {
+      repo: 'org/repo', enabled: false, events: ['issue_opened'], fromAuthor: null, automationId: null
+    } } }))
+    const view = await snapshot()
+    const input = { repo: 'org/repo', demo: false, revision: view.revision, sourceFile: file }
+    await assert.rejects(request('github.merges', { ...input, repo: 'org/other' }))
+    assert.equal(github.prReads, 0)
+    for (let i = 0; i < 2; i++) {
+      const result = await request('github.merges', input) as { prMergeWindows: { today: { total: number } } }
+      assert.equal(result.prMergeWindows.today.total, 1)
+    }
+    assert.equal(github.prReads, 1)
+    github.offline = true
+    assert.deepEqual(await request('github.merges', { ...input, refresh: true }), { prMergeWindows: null })
+    await request('demo.load')
+    const demo = await snapshot()
+    const simulated = await request('github.merges', { repo: 'demo/board', demo: true, revision: demo.revision })
+    assert.ok(JSON.stringify(simulated).includes('buckets'))
+    assert.equal(github.prReads, 2)
+  }))
+
+test('observe-only ledgers reject both terminal reconciliation actions with no side effects', () =>
+  fixture(async ({ request, snapshot }) => {
+    await request('bot.attach', { demo: false, revision: 0, botId: 'bot-a', mode: 'observe' })
+    const { stateFile } = await snapshot()
+    const meta = { id: 'stale', at: '2026-12-30' }
+    updateState(stateFile, 1, s => transition(s, { ...meta, type: 'add', title: 'Old' }))
+    updateState(stateFile, 2, s => transition(s, { ...meta, type: 'start', dispatchId: 'ctx_old' }))
+    const before = readFileSync(stateFile, 'utf8')
+    for (const action of ['complete', 'cancel'])
+      await assert.rejects(request('order.reconcile', {
+        action, id: meta.id, kind: 'stale_dispatch', expectedRevision: 3
+      }), /只读/)
+    assert.equal(readFileSync(stateFile, 'utf8'), before)
+  }))
+
+test('board ETag ignores unrelated workspace activity and changes when a tree becomes active', () =>
+  fixture(async ({ request, listSpaces }) => {
+    const spaces = Array.from({ length: 37 }, (_, i) => ({
+      id: 'w' + (i + 1), name: 'Tree ' + i, branch: 'branch-' + i, kind: 'worktree',
+      path: '/repo/' + i, hostId: 'local',
+      status: { state: i ? 'inactive' : 'working', unread: false, terminalCount: 0, lastActivityAt: 1 }
+    }))
+    listSpaces(spaces)
+    const read = async (ifNoneMatch?: string) =>
+      await request('snapshot', { view: 'map', ...(ifNoneMatch && { ifNoneMatch }) }) as {
+        etag: string; workspaces: { id: string }[]
+      }
+    const first = await read()
+    assert.equal(first.workspaces.length, 1)
+    assert.ok(first.etag)
+    spaces[10].status.lastActivityAt++
+    listSpaces(spaces)
+    assert.deepEqual(await read(first.etag), { unchanged: true, etag: first.etag })
+    spaces[10].status.state = 'working'
+    listSpaces(spaces)
+    const next = await read(first.etag)
+    assert.equal(next.workspaces.length, 2)
+    assert.notEqual(next.etag, first.etag)
+  }))
+
+test('remote Skill is a fixed read-only resource outside the snapshot and ETag', () =>
+  fixture(async ({ request }) => {
+    const path = 'skills/relaypod-remote-scheduler/SKILL.md'
+    const content = readFileSync(new URL('./' + path, import.meta.url), 'utf8')
+    const board = await request('snapshot', { view: 'map' }) as { etag: string }
+    assert.ok(board.etag)
+    for (const demoMode of [false, true]) {
+      const reply = await request('remoteSkill.read', { demoMode, path: cliPath })
+      assertJson(reply)
+      assert.deepEqual(reply, { path, content })
+      assert.ok(!JSON.stringify(reply).includes(fileURLToPath(new URL('.', import.meta.url))))
+    }
+    assert.deepEqual(await request('snapshot', { view: 'map', ifNoneMatch: board.etag }),
+      { unchanged: true, etag: board.etag })
+    for (const snapshot of [board, await request('snapshot', { view: 'config' })])
+      assert.doesNotMatch(JSON.stringify(snapshot), /name: relaypod-remote-scheduler|远端聊天任务自动入单分诊/)
   }))

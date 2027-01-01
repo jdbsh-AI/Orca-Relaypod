@@ -1,4 +1,4 @@
-# Relaypod v1.2.0 verification
+# Relaypod v1.3.0 verification
 
 The release candidate is a self-contained Orca plugin. The repository root contains the v2 manifest, MIT license, Worker, HTML panel, scheduler instructions and CLI. No build or npm install is required to run it.
 
@@ -6,20 +6,20 @@ The release candidate is a self-contained Orca plugin. The repository root conta
 
 | Check | Result |
 | --- | --- |
-| Node 24.24.0 tests | 155 passed, no failures or skips |
-| Orca test runner | 217 passed, including the 155 Node tests and 62 Worker tests. No failures or skips. |
+| Node 24.24.0 tests | 192 passed, no failures or skips |
+| Orca test runner | 259 passed, including the 192 Node tests and 67 Worker tests. No failures or skips. |
 | Orca types, validation, inspection and checks | Types generated. All three checks returned `valid: true` with no errors or reported warnings. |
 | TypeScript | TypeScript 5.9.3 passed `--strict --noEmit` with zero errors |
-| Release entry | Root-level version `1.2.0` from committed HEAD. The entry omits `sourcePath` and includes a 64-digit hexadecimal `contentHash` |
-| Packaging | Privacy keyword scan across all 38 tracked text files found no real host or Bot names, private project identifiers, personal paths or credentials. Git whitespace checks passed. |
+| Release entry | Root-level version `1.3.0` from committed HEAD. The entry omits `sourcePath` and includes a 64-digit hexadecimal `contentHash` |
+| Packaging | Privacy keyword scan across all 39 tracked text files found no real host or Bot names, private project identifiers, personal paths or credentials. Git whitespace checks passed. |
 
-The automated tests cover local and paired question cards, draft retention during polling, duplicate answers and the Webhook answer payload using simulated services. Live Bot sessions and external Webhook delivery were not exercised.
+Automated tests exercised chat intake, native question synchronization and retries, draft retention, refresh coalescing and lazy history loading with simulated services.
 
 Run `orca plugin release-entry . --json` on the release commit to reproduce the full hash. Editing this document changes the hashed content.
 
 ## Previous checks retained for reference
 
-The browser, heatmap, documentation and visual asset checks below were not repeated for this release.
+This run excluded live Bot sessions, external Webhook delivery, installation and marketplace indexing. The browser matrix, interactive heatmap checks, documentation walkthrough and visual review below are historical results.
 
 | Check | Result |
 | --- | --- |
@@ -36,18 +36,18 @@ The browser smoke test exercises the real panel and Worker with simulated Orca s
 - Steering tests use simulated local and paired Bot directories. They check the exact argument vector, control-character removal, stale and inactive dispatches, environment mismatch, demo isolation and the filtered receipt. Chrome exercises Enter, Escape and focus navigation.
 - Reconciliation distinguishes missing evidence from an empty inventory. Tests cover both anomaly types, previous-stage receipts, truncated lists, optimistic locking, owner decisions, reset history and removal of invalidated delivery approvals. Recovery operates on the local ledger. Paired Items retain their native version checks.
 
-## Visual assets
+## Visual assets (reference)
 
 | Asset | Dimensions | Bytes |
 | --- | ---: | ---: |
 | [Icon](../assets/icon.png) | 512 × 512 | 32,022 |
-| [Cover](../assets/cover.png) | 1600 × 1000 | 661,001 |
+| [Cover](../assets/cover.png) | 1600 × 1000 | 659,868 |
 | [Map, dark](../assets/screenshot-map-dark.png) | 1280 × 800 | 435,160 |
 | [Map, light](../assets/screenshot-map-light.png) | 1280 × 800 | 406,557 |
 | [Loop](../assets/screenshot-loop.png) | 1280 × 800 | 410,443 |
 | [Workflow](workflow-demo.gif) | 1200 × 480 | 586,056 |
 
-The five manifest PNGs total 1,945,183 bytes. The workflow loops for eight seconds at 15 fps. Three decoded frames were checked for legibility and clipping. Screenshots use the English in-memory demo.
+The five manifest PNGs total 1,944,050 bytes. This run checked file sizes and cover dimensions only. The workflow loops for eight seconds at 15 fps. Three decoded frames were checked for legibility and clipping. Screenshots use the English in-memory demo.
 
 ## Reproduce from the repository root
 

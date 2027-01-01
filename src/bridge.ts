@@ -1,4 +1,5 @@
 import { msg, type Locale } from './i18n.ts'
+import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { lstat, readFile } from 'node:fs/promises'
@@ -134,8 +135,8 @@ export async function inspectWorkerHandle(dispatchId: string, query = queryLocal
 export async function switchTerminal(handle: string, query = queryLocalCli) {
   check(validHandle(handle), '线程句柄无效')
   const { ok, result } = await query(['terminal', 'switch', '--terminal', handle, '--json'])
-  const navigated = result?.focus?.navigated ?? result?.navigated
-  return { navigated: ok === true && (navigated === undefined || navigated === true) }
+  const navigated = Object.hasOwn(result?.focus ?? {}, 'navigated') ? result.focus.navigated : result?.navigated
+  return { navigated: ok === true && navigated === true }
 }
 
 function checkBotName(name: string) {
@@ -150,29 +151,45 @@ export async function loadBotHomeSession(name: string, query = queryLocalCli): P
   return homes.length === 1 && validSession(homes[0].id) ? homes[0].id : null
 }
 
+// SWR is opt-in per snapshot read. A foreground refresh owns a new generation:
+// a late poll can neither overwrite its result nor publish an obsolete update.
 export function cached<T>(load: (force: boolean) => Promise<T>, empty: T, ttl = 60_000) {
-  let value = empty,
-    expires = 0,
-    stale = true
-  let pending: Promise<void> | undefined
-  return async (force = false) => {
-    if (force || expires <= Date.now()) {
-      pending ??= load(force)
-        .then((result) => {
-          value = result
-          stale = false
-          expires = Date.now() + ttl
+  type Result = { value: T; stale: boolean; revalidating?: boolean }
+  let current: Result = { value: empty, stale: true }
+  let expires = 0, ready = false
+  let pending: Promise<Result> | undefined
+  let fingerprint: string | undefined
+  const hash = (data: T) => createHash('sha256').update(JSON.stringify(data)).digest('base64url')
+  return async (force = false, onUpdate?: () => void): Promise<Result> => {
+    if (!force && expires > Date.now()) return current
+    const background = !force && ready && onUpdate
+    if (force || !pending) {
+      const previous = current
+      const started = Date.now()
+      const flight: Promise<Result> = Promise.resolve().then(() => load(force))
+        .then(value => ({ value, stale: false }), () => ({ value: previous.value, stale: true }))
+        .then(result => {
+          // A foreground reader awaiting a superseded poll also needs the new
+          // result, e.g. before a background frame can reconcile pending Items.
+          if (pending !== flight) return pending ?? current
+          const next = onUpdate && !result.stale ? hash(result.value) : undefined
+          const changed = background && (result.stale !== previous.stale ||
+            (!result.stale && next !== (fingerprint ?? hash(previous.value))))
+          if (!result.stale) {
+            fingerprint = next
+            ready = true
+          }
+          current = result
+          // Measure SWR age from dispatch, so 800ms RTT does not skip the next 5s poll.
+          expires = result.stale ? Date.now() + Math.min(ttl, 3000) : started + ttl
+          if (changed) background()
+          return result
+        }).finally(() => {
+          if (pending === flight) pending = undefined
         })
-        .catch(() => {
-          stale = true
-          expires = Date.now() + 10_000
-        })
-        .finally(() => {
-          pending = undefined
-        })
-      await pending
+      pending = flight
     }
-    return { value, stale }
+    return background ? { ...current, revalidating: true } : pending
   }
 }
 
@@ -301,15 +318,64 @@ function dispatchRef(value: unknown) {
   return field(value, 1024) ? value.trim() : null
 }
 
+function timestamp(value: unknown) {
+  const ms = typeof value === 'number' ? value : typeof value === 'string' ? Date.parse(value) : NaN
+  return ms > 0 && ms <= 8640000000000000 ? ms : undefined
+}
+
+export type WorkerProgress = {
+  startedAt?: number
+  lastActivityAt?: number
+  progressUpdatedAt?: number
+  progressNote?: string
+}
+
+// Snapshot reads never await worker-show. Bound both pending calls and cached, scoped results.
+export function workerActivity(onUpdate?: () => void) {
+  const entries = new Map<string, { expires: number; value?: WorkerProgress }>()
+  let pending = 0
+  return (scope: string, id: string, query = queryLocalCli) => {
+    if (!validDispatch(id)) return
+    const key = JSON.stringify([scope, id])
+    const now = Date.now()
+    const cached = entries.get(key)
+    if (cached && now < cached.expires) return cached.value
+    if (pending >= 4) return onUpdate && cached?.value
+    entries.delete(key)
+    if (entries.size >= 64) entries.delete(entries.keys().next().value!)
+    const entry: { expires: number; value?: WorkerProgress } = { expires: now + 20_000, value: onUpdate && cached?.value }
+    entries.set(key, entry)
+    pending++
+    void query(['orchestration', 'worker-show', '--dispatch', id, '--json'], 2000)
+      .then(({ ok, result }) => {
+        const { worker, dispatch } = result ?? {}
+        const ids = [worker?.dispatchId, dispatch?.id, dispatch?.dispatchId].filter(x => x != null)
+        if (ok === false || !ids.length || ids.some(x => x !== id)) return
+        const note = worker?.progressNote ?? dispatch?.progressNote ?? result.progressNote
+        entry.value = {
+          startedAt: timestamp(worker?.startedAt ?? dispatch?.startedAt),
+          lastActivityAt: timestamp(worker?.lastActivityAt ?? dispatch?.lastActivityAt ?? result.lastActivityAt),
+          progressUpdatedAt: timestamp(worker?.progressUpdatedAt ?? dispatch?.progressUpdatedAt ?? result.progressUpdatedAt),
+          progressNote: typeof note === 'string' ? note.slice(0, 2000).trim() : undefined
+        }
+        if (entry.value.progressNote !== cached?.value?.progressNote ||
+            entry.value.startedAt !== cached?.value?.startedAt) onUpdate?.()
+      })
+      .catch(() => {})
+      .finally(() => { pending-- })
+    return entry.value
+  }
+}
+
 function parseItem(row: BotRow) {
-  const { number, title, status, links } = row
+  const { number, title, links } = row
+  const status = field(row.status) ? row.status.toLowerCase().replace(/[ -]/g, '_') : ''
   if (
     typeof number !== 'number' ||
     !Number.isSafeInteger(number) ||
     number < 1 ||
     !field(title, 4096) ||
-    !field(status) ||
-    !['planned', 'in_progress', 'waiting', 'needs_you'].includes(status) ||
+    !['planned', 'in_progress', 'waiting', 'needs_you', 'done'].includes(status) ||
     (links != null && !Array.isArray(links))
   )
     return
@@ -317,9 +383,11 @@ function parseItem(row: BotRow) {
   for (const link of links ?? []) {
     if (link?.kind === 'dispatch') ids.push(dispatchRef(link.ref))
   }
+  const updatedAt = [row.mergedAt, row.completedAt, row.closedAt, row.doneAt, row.lastActivityAt,
+    row.updatedAt, row.createdAt].map(timestamp).find(Boolean)
   const question = status === 'needs_you' ? nativeQuestion(row, number) : undefined
   return {
-    number, title: title.trim(), status, ...(question && { nativeQuestion: question }),
+    number, title: title.trim(), status, ...(updatedAt && { updatedAt }), ...(question && { nativeQuestion: question }),
     dispatchIds: ids.filter((id): id is string => !!id)
   }
 }
@@ -328,6 +396,7 @@ export { liveWorkerStates }
 
 export function parseWorker(row: BotRow) {
   const { id, title, agent, state, workspace } = row
+  const startedAt = timestamp(row.startedAt)
   if (!field(id, 1024) || !field(title, 4096) || !field(state) || !liveWorkerStates.includes(state)) return
   return {
     id,
@@ -336,6 +405,7 @@ export function parseWorker(row: BotRow) {
     state,
     dispatchId: dispatchRef(row.dispatchId),
     workspace: field(workspace, 4096) ? workspace : null,
+    ...(startedAt && { startedAt }),
     ...(field(row.model) && { model: row.model }),
     ...(field(row.effort) && { effort: row.effort }),
     ...(field(row.branch) && { branch: row.branch }),
@@ -360,7 +430,7 @@ export async function listBotItems(query: ListQuery, id: string, name: string, r
     const remaining = cursor ? end - Date.now() : budget
     check(remaining > 0 && rows.length < 5000, 'Item 清单不完整')
     const data = await query([
-      'bot', 'item', 'list', '--bot', id, ...(remote ? ['--all'] : []),
+      'bot', 'item', 'list', '--bot', id, '--all',
       ...(cursor ? ['--cursor', cursor] : []), '--json'
     ], remaining) as ListResult
     const page = data?.result
@@ -394,25 +464,19 @@ export function createBotRuntimeLoader(query: ListQuery = queryLocalCli) {
       return (result.items as unknown[]).flatMap(row =>
         row && typeof row === 'object' ? parseWorker(row as BotRow) ?? [] : [])
     }
-    return cached(
-      async () => {
-        const [items, workers] = await Promise.allSettled([
-          listBotItems(query, id, name).then(rows =>
-            rows.flatMap(row => row && typeof row === 'object' ? parseItem(row as BotRow) ?? [] : [])),
-          work()
-        ])
-        return {
-          items: items.status === 'fulfilled' ? items.value : [],
-          workers: workers.status === 'fulfilled' ? workers.value : [],
-          stale: items.status === 'rejected' || workers.status === 'rejected'
-        }
-      },
-      { items: [], workers: [], stale: true },
-      4000
-    )
+    const items = cached(async () => (await listBotItems(query, id, name)).flatMap(row =>
+      row && typeof row === 'object' ? parseItem(row as BotRow) ?? [] : []), [], 4800)
+    const workers = cached(work, [], 4800)
+    return async (force: boolean, onUpdate?: () => void) => {
+      const [ledger, team] = await Promise.all([items(force, onUpdate), workers(force, onUpdate)])
+      return {
+        items: ledger.value, workers: team.value, stale: ledger.stale || team.stale,
+        ...((ledger.revalidating || team.revalidating) && { revalidating: true })
+      }
+    }
   }
   let current: { name: string; id: string; read: ReturnType<typeof reader> } | undefined
-  return async (name: string, verifiedId?: string, refresh = false) => {
+  return async (name: string, verifiedId?: string, refresh = false, onUpdate?: () => void) => {
     checkBotName(name)
     // The worker already resolved the attachment from its directory. Standalone
     // callers must also have exactly one local, unpaused directory match.
@@ -425,12 +489,12 @@ export function createBotRuntimeLoader(query: ListQuery = queryLocalCli) {
     check(safeBotId(id), 'Bot 编号无效')
     // A write-time verification must not join a poll that started before the click.
     if (refresh || current?.name !== name || current.id !== id) current = { name, id, read: reader(name, id) }
-    return (await current.read(refresh)).value
+    return current.read(refresh, onUpdate)
   }
 }
 
 export const loadBotRuntime = createBotRuntimeLoader()
-export type BotRuntime = Awaited<ReturnType<typeof loadBotRuntime>>
+export type BotRuntime = Awaited<ReturnType<typeof loadBotRuntime>> & { revalidating?: boolean }
 
 const managedPrefix = 'Relaypod · GitHub 自动调度'
 type ManagedAutomation = { id: string; name: string; enabled: boolean }
@@ -542,6 +606,24 @@ function managedRepos(row?: BotRow): string[] {
   })
 }
 
+export function validPrRepo(repo: unknown): repo is string {
+  return validCandidate(repo) && !repo.split('/')[0].endsWith('-') &&
+    !/\/\.{1,2}$/.test(repo) && repo.split('/')[1].length <= 100
+}
+
+export async function listMergedPrTimes(repo: string): Promise<number[]> {
+  check(validPrRepo(repo), 'GitHub owner/repo 无效')
+  const { stdout } = await execute('gh', [
+    'pr', 'list', '--repo', repo, '--state', 'merged', '--limit', '100', '--json', 'number,mergedAt,title'
+  ], {
+    shell: false, timeout: 6000, maxBuffer: 512 * 1024,
+    env: { ...process.env, GH_HOST: 'github.com', GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1' }
+  })
+  const rows = JSON.parse(stdout)
+  check(Array.isArray(rows), 'GitHub PR')
+  return rows.slice(0, 100).flatMap(row => timestamp(row?.mergedAt) ?? [])
+}
+
 export async function listGhRepos(owner?: string): Promise<BotRow[]> {
   check(owner === undefined || validOwner(owner), 'GitHub 账号无效')
   const { stdout } = await execute('gh', [
@@ -577,11 +659,45 @@ export function remoteGithubPrompt(policy: string, { repo, events, fromAuthor }:
   return policy + '\nGitHub 触发范围 ' + JSON.stringify({ repo, events, fromAuthor })
 }
 
+// Share raw read-only inventories, never the Bot-specific interpretation or
+// write-time verification. Paired hosts supply their own environment bucket.
+export function createHostInventory(query = queryLocalCli) {
+  function loader(kind: 'repo' | 'automations') {
+    return cached(() => query([kind, 'list', '--json'], 2500), null, 15_000)
+  }
+  const repos = loader('repo')
+  let rules = loader('automations')
+  async function list(kind: 'repo' | 'automations', refresh = false) {
+    const { value, stale } = await (kind === 'repo' ? repos : rules)(refresh)
+    check(!stale && value, 'Orca CLI 不可用')
+    return value
+  }
+  return { list, invalidatePolicies() { rules = loader('automations') } }
+}
+
+const inventories = new WeakMap<typeof queryLocalCli, Map<string, ReturnType<typeof createHostInventory>>>()
+export function hostInventory(query: typeof queryLocalCli, environment = '') {
+  let hosts = inventories.get(query)
+  if (!hosts) {
+    hosts = new Map()
+    inventories.set(query, hosts)
+  }
+  let inventory = hosts.get(environment)
+  if (!inventory) {
+    inventory = createHostInventory(query)
+    hosts.set(environment, inventory)
+  }
+  return inventory
+}
+
 export function createGithubBridge(
   query = queryLocalCli,
   remote?: { id: string; githubLinked?: boolean; environment?: string | null },
-  listRepos = listGhRepos
+  listRepos = listGhRepos,
+  inventory = hostInventory(query, remote?.environment ?? '')
 ) {
+  const failedOwners = new Map<string, number>()
+  let connectorsRetryAt = 0
   // Each paired host owns its bridge. Keep the slower account lookup independent
   // of the 15s automation inventory and never reuse it for a different owner set.
   const catalogs = new Map<string, { scope: string; read: ReturnType<typeof cached<BotRow[]>> }>()
@@ -590,8 +706,12 @@ export function createGithubBridge(
     function remember(owner: unknown) {
       if (validOwner(owner) && !owners.has(owner.toLowerCase())) owners.set(owner.toLowerCase(), owner)
     }
-    if (!remote) {
-      const result = await query(['bot', 'connectors', '--json'], 2500).then(r => r.result, () => null)
+    if (!remote && Date.now() >= connectorsRetryAt) {
+      const result = await query(['bot', 'connectors', '--json'], 2500).then(r => r.result, error => {
+        const unsupported = error?.code === 'invalid_argument' || /unsupported|unknown command/i.test(error?.message)
+        connectorsRetryAt = unsupported ? Infinity : Date.now() + 600_000
+        return null
+      })
       if (result?.bot === name && (!result.botId || result.botId === id) && Array.isArray(result.workspaces))
         for (const ws of result.workspaces) if (ws?.source === 'github') remember(ws.label)
     }
@@ -616,11 +736,17 @@ export function createGithubBridge(
     if (catalog?.scope !== scope) {
       const read = cached(async () => {
         const groups = await Promise.all(targets.map(async owner => {
+          const key = owner?.toLowerCase()
+          if (key && (failedOwners.get(key) ?? 0) > Date.now()) return []
           try {
             const repos = await listRepos(owner)
+            if (key) failedOwners.delete(key)
             return repos.filter(r => validCandidate(r?.nameWithOwner) &&
               (!owner || r.nameWithOwner.split('/')[0].toLowerCase() === owner.toLowerCase()))
-          } catch {
+          } catch (error) {
+            // A missing executable says nothing about the owner.
+            if (key && (error as NodeJS.ErrnoException)?.code !== 'ENOENT')
+              failedOwners.set(key, Date.now() + 600_000)
             return [] // Optional CLI, offline, or insufficient access. Keep manual entry.
           }
         }))
@@ -635,7 +761,7 @@ export function createGithubBridge(
     return { accounts: [...owners.values()], ...merged }
   }
 
-  async function probe(id: string, name: string, knownId?: string | null, mode = 'snapshot') {
+  async function probe(id: string, name: string, knownId?: string | null, mode = 'snapshot', switched = false) {
     const saving = mode === 'save'
     const [connection, repos, managed] = await Promise.allSettled([
       query(['automations', 'trigger-options', '--bot', remote?.id ?? name, '--json'], 2500).then(
@@ -647,12 +773,13 @@ export function createGithubBridge(
           ) as boolean
         }
       ),
-      saving ? [] : query(['repo', 'list', '--json'], 2500).then(({ result }) => {
+      saving ? [] : inventory.list('repo', switched || mode === 'refresh').then(({ result }) => {
         check(Array.isArray(result?.repos), '仓库目录不可用')
         return (result.repos as BotRow[]).filter(row => row && (remote || localRecord(row)) &&
           (!row.kind || row.kind === 'git'))
       }),
-      query(['automations', 'list', '--json'], 2500).then(({ result }) => {
+      (saving ? query(['automations', 'list', '--json'], 2500)
+        : inventory.list('automations', switched || mode === 'refresh')).then(({ result }) => {
         check(!result?.stale && !result?.truncated && !result?.nextCursor && !result?.hasMore, '自动化列表不完整')
         const automation = findManaged(result?.automations, id, knownId)
         const row = automation && result.automations.find((r: BotRow) =>
@@ -684,11 +811,16 @@ export function createGithubBridge(
     if (mode === 'save') return probe(id, name, knownId, mode)
     const key = JSON.stringify([id, name, knownId])
     if (current?.key !== key) {
+      let switched = !!current
       const empty = { connected: false, repoCandidates: [], managedAutomation: null, stale: true }
       current = {
         key,
         read: cached<GithubStatus>(
-          force => probe(id, name, knownId, force ? 'refresh' : 'snapshot'), empty, 15000
+          force => {
+            const result = probe(id, name, knownId, force ? 'refresh' : 'snapshot', switched)
+            switched = false
+            return result
+          }, empty, 15000
         )
       }
     }
@@ -761,6 +893,7 @@ export function createGithubBridge(
       throw new Error('GitHub 调度保存失败，请刷新并核对 Orca 自动化')
     } finally {
       current = undefined
+      inventory.invalidatePolicies()
     }
   }
   return { loadBotGithubStatus, syncGithubAutomation, invalidateGithub: () => { current = undefined } }
@@ -830,7 +963,12 @@ export function contextBot(
   return matches.length === 1 && remote(matches[0]) ? matches[0] : null
 }
 
-export function botFolder(bot: Pick<AttachedBot, 'botId'>, home = homedir()) {
+const folders = new Map<string, { path: string; expires: number }>()
+export function botFolder(bot: Pick<AttachedBot, 'botId'>, home = homedir(), fresh = false) {
+  const key = JSON.stringify([home, bot.botId])
+  const hit = folders.get(key)
+  if (!fresh && hit && hit.expires > Date.now()) return hit.path
+  folders.delete(key)
   const root = join(home, '.orca', 'bots')
   try {
     if (realpathSync(root) !== join(realpathSync(home), '.orca', 'bots')) return
@@ -841,6 +979,10 @@ export function botFolder(bot: Pick<AttachedBot, 'botId'>, home = homedir()) {
       if (botIdAtFolder(folder, home) !== bot.botId) continue
       if (match) return // Ambiguous directories must never be used for installation.
       match = folder
+    }
+    if (match) {
+      if (folders.size >= 64) folders.delete(folders.keys().next().value!)
+      folders.set(key, { path: match, expires: Date.now() + 60_000 })
     }
     return match
   } catch {
@@ -874,7 +1016,9 @@ export function botGuide(
     msg(locale, 'guideFiles'),
     bot.mode === 'observe'
       ? msg(locale, 'guideObserve')
-      : msg(locale, 'guideWorkflow')
+      : msg(locale, 'guideWorkflow') + '\n' + msg(locale, 'guideWake', {
+          rule: 'Relaypod 调度唤醒', bot: bot.name, host: bot.environment ?? msg(locale, 'localHost')
+        })
   ].join('\n')
   return { target, cli, steps }
 }

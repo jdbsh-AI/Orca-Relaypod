@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, readdirSync, readFileSync, writeFileSync, statSync } from 'node:fs'
+import { mkdtempSync, rmSync, readdirSync, readFileSync, writeFileSync, statSync, renameSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync, execFile } from 'node:child_process'
@@ -567,4 +567,46 @@ console.log(JSON.stringify({ok:true, result}))
     assert.equal(data.incomplete.workspaces, !!incomplete)
     assert.equal(readFileSync(file, 'utf8'), before)
   }
+})
+
+test('CLI reconcile rechecks the anomaly and requires a revision before closing a stale slot', t => {
+  for (const action of ['complete', 'cancel']) {
+    const file = directory(t)
+    const cmd = client(file)
+    const id = cmd('order', 'add', '--title', 'Old').order.id
+    cmd('stage', 'start', id, '--dispatch', 'ctx_old', '--role', 'developer', '--difficulty', 'easy')
+    const cli = join(file, '..', 'inventory')
+    writeFileSync(cli, '#!/bin/sh\necho \'{"ok":true,"result":{"workers":[],"worktrees":[]}}\'\n', { mode: 0o700 })
+    const run = (...rest) => spawnSync(process.execPath, [ctl, 'reconcile', id, '--action', action,
+      '--kind', 'stale_dispatch', '--json', ...rest], {
+      env: { ...env(file), ORCA_CLI_COMMAND: cli }, encoding: 'utf8'
+    })
+    for (const args of [[], ['--revision', '1'], ['--revision', '2', '--demoMode']])
+      assert.notEqual(run(...args).status, 0)
+    const result = run('--revision', '2')
+    assert.equal(result.status, 0, result.stdout)
+    assert.equal(JSON.parse(result.stdout).order.stage, action === 'complete' ? 'merged' : 'canceled')
+    assert.equal(cmd('mise').concurrency.active, 0)
+  }
+})
+
+test('state memo isolates callers and detects equal-size equal-mtime atomic replacements', t => {
+  const file = directory(t)
+  updateState(file, 0, add)
+  const time = new Date(1700000000000)
+  utimesSync(file, time, time)
+  const original = statSync(file)
+  readState(file).orders[0].title = 'mutated'
+  assert.equal(readState(file).orders[0].title, '测试')
+  const view = readState(file, 'snapshot')
+  assert.equal(view, readState(file, 'snapshot'))
+  assert.throws(() => { view.orders[0].title = 'mutated' }, TypeError)
+  const next = file + '.next'
+  writeFileSync(next, readFileSync(file, 'utf8').replace('测试', '更新'))
+  utimesSync(next, time, time)
+  renameSync(next, file)
+  assert.equal(statSync(file).size, original.size)
+  assert.equal(statSync(file).mtimeMs, original.mtimeMs)
+  assert.notEqual(statSync(file).ino, original.ino)
+  assert.equal(readState(file).orders[0].title, '更新')
 })

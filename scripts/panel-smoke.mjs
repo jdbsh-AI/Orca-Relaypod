@@ -100,7 +100,9 @@ const stop = await install(
   host,
   {
     listGhRepos: async () => [],
+    listMergedPrTimes: async () => { throw Error('unexpected live request') },
     queryCli: async (args) => {
+      if (args[1] === 'worker-show') return { result: { worker: { dispatchId: args[3] } } }
       if (args[1] === 'send') {
         instructions.push(args)
         return { ok: true, result: { messageId: 'msg_1' } }
@@ -140,7 +142,7 @@ const stop = await install(
         if (args[1] === 'trigger-options') return { result: { connected: ['github'] } }
         if (args[1] === 'list') return { result: { automations: remoteRule ? [remoteRule] : [] } }
         assert.equal(args[1], 'create')
-        remoteRule = { id: 'wake', bot: { botId: 'remote' }, enabled: true, prompt: args[args.indexOf('--prompt') + 1] }
+        remoteRule = { id: 'wake', on: args[args.indexOf('--on') + 1], bot: { botId: 'remote' }, enabled: true, prompt: args[args.indexOf('--prompt') + 1] }
         return { result: { automation: remoteRule } }
       }
       if (args[0] === 'repo')
@@ -150,6 +152,7 @@ const stop = await install(
       if (args[0] === 'webhooks') return { result: { hooks: hooks.filter((h) => h.botId === args[3]) } }
       if (args[1] === 'list') {
         const create = automationCalls.find(a => a[1] === 'create')
+        if (!create) return { result: { automations: [] } }
         return { result: { automations: [{ id: 'a', botId: create[3],
           on: create[create.indexOf('--on') + 1], prompt: create[create.indexOf('--prompt') + 1] }] } }
       }
@@ -223,9 +226,14 @@ try {
   await p.exposeFunction('rpc', async (name, data) => {
     assert.ok(['zh', 'en', 'ja'].includes(data.locale))
     const result = await requests[name](data)
-    if (name !== 'factory.snapshot') return result
+    if (name !== 'factory.snapshot' || result.unchanged) return result
     assert.equal(result.locale, data.locale)
     if (!scenario) return result
+    if (scenario.attachedBot) return {
+      ...result, demo: false, focusedBot: null,
+      config: { ...result.config, attachedBot: scenario.attachedBot },
+      liveBotWork: { items: [], workers: [], stale: scenario.stale }
+    }
     const remote = scenario === 'remote-guide'
     const attached = scenario === 'connected'
     const bot = { id: 'fixture', name: 'Studio', agent: 'codex', isLocal: !remote, attached,
@@ -235,7 +243,9 @@ try {
       ...(attached && {
         anomalies: [{ orderId: '5020', kind: 'stale_dispatch' }, { orderId: '5021', kind: 'missing_worktree' }],
         roleThreads: { ...result.roleThreads, reviewer: [
-          { kind: 'worker', title: 'Review', state: 'working', dispatchId: 'ctx_review' }
+          { kind: 'worker', title: 'Review', state: 'working', dispatchId: 'ctx_review',
+            startedAt: Date.now() - 4320000, lastActivityAt: Date.now() - 720000,
+            progressNote: '<img src=x onerror=alert(1)>' + 'progress'.repeat(45) }
         ] }
       }),
       config: { ...result.config, attachedBot: { botId: attached ? bot.id : 'prev', name: 'Project', mode: 'workflow' } },
@@ -256,23 +266,40 @@ try {
   await p.waitForLoadState('networkidle')
   assert.equal(await p.title(), 'Relaypod')
   assert.equal(await p.locator('header h1').textContent(), 'Relaypod')
+  const brand = p.locator('.brand')
+  const badge = brand.locator('[data-part=affiliation]')
+  const originalBadge = await badge.elementHandle()
+  assert.ok(await badge.isHidden())
+  const brandHeight = await brand.evaluate(row => row.clientHeight)
   console.log('Relaypod page title and sidebar heading PASS, DPR', deviceScaleFactor)
   const checkBrand = () =>
-    p.locator('.brand').evaluate((row) => {
+    brand.evaluate((row, height) => {
       const logo = row.querySelector('svg')
       const title = row.querySelector('h1')
+      const affiliation = row.querySelector('[data-part=affiliation]')
       const refresh = row.querySelector('[data-action=refresh]')
       const center = (el) => el.getBoundingClientRect().top + el.getBoundingClientRect().height / 2
+      const box = affiliation.getBoundingClientRect()
+      const style = getComputedStyle(affiliation)
+      if (!affiliation.hidden && (
+        !affiliation.textContent || affiliation.title !== affiliation.textContent || affiliation.childElementCount ||
+        style.whiteSpace !== 'nowrap' || style.overflow !== 'hidden' || style.textOverflow !== 'ellipsis' ||
+        box.width < 48 || box.left <= title.getBoundingClientRect().right ||
+        box.right >= refresh.getBoundingClientRect().left || Math.abs(center(affiliation) - center(title)) > 1
+      )) throw Error('Bot attribution at ' + innerWidth)
       if (
+        row.clientHeight !== height || row.scrollWidth > row.clientWidth ||
+        refresh.querySelector('svg').clientWidth !== 17 ||
         logo.clientWidth !== 30 || logo.clientHeight !== 30 ||
         logo.querySelectorAll('linearGradient').length !== 2 ||
         logo.querySelector('circle')?.getAttribute('fill') !== '#fb923c' ||
         getComputedStyle(title).fontSize !== '21px' ||
         Math.abs(center(logo) - center(title)) > 1 ||
         Math.abs(center(logo) - center(refresh)) > 1 ||
-        [...row.children].some((el) => el.scrollWidth > el.clientWidth || el.getBoundingClientRect().right > innerWidth)
+        [...row.children].some(el => (el !== affiliation && el.scrollWidth > el.clientWidth) ||
+          el.getBoundingClientRect().right > innerWidth)
       ) throw Error('Brand layout at ' + innerWidth)
-    })
+    }, brandHeight)
   const click = async (selector) => p.locator(selector).first().click()
   const tab = async (name) => {
     await click('nav [data-value="' + name + '"]')
@@ -385,6 +412,8 @@ try {
   assert.deepEqual(await hubAnimations(), [])
   await click('[data-action="demo"]')
   await p.waitForSelector('[data-action="clear"]')
+  assert.ok(await badge.isHidden())
+  assert.equal(await badge.getAttribute('title'), '')
   // Exercise the real worker and the already-open frame. Only synthesize Bot identities
   // and readiness for the isolated screens, so no real host or automation is needed.
   const matrix = [
@@ -400,12 +429,12 @@ try {
       if (doc.lang !== lang || doc.scrollWidth !== innerWidth || document.body.scrollWidth !== innerWidth)
         issues.push([doc.lang, doc.scrollWidth, document.body.scrollWidth])
       const picker = document.querySelector('select#githubRepos')
-      if (picker && (picker.getBoundingClientRect().right > innerWidth || picker.clientWidth < 100))
+      if (picker?.getClientRects().length && (picker.getBoundingClientRect().right > innerWidth || picker.clientWidth < 100))
         issues.push(['Repository picker width', picker.clientWidth])
       const content = [...document.querySelectorAll('header,main,dialog')].map(el =>
         [el.textContent, ...[...el.querySelectorAll('[title],[placeholder],[aria-label]')].flatMap(n =>
           [n.title, n.placeholder, n.getAttribute('aria-label')])].join(' ')
-      ).join(' ')
+      ).join(' ').replaceAll('Relaypod 调度唤醒', '') // exact Orca identifier, shared by every locale
       if (lang === 'en' && /\p{Script=Han}/u.test(content)) issues.push(content.match(/.{0,15}\p{Script=Han}.{0,15}/u)[0])
       if (lang === 'ja' && /调度|审查|配置页|审批|简体|载入|默认|工单|待你|刷新|已合并|预设|补充说明/.test(content))
         issues.push('Chinese copy in Japanese UI')
@@ -414,7 +443,7 @@ try {
         const rect = el.getBoundingClientRect()
         const overflow = el.scrollWidth > el.clientWidth + 1 && !el.matches('.ellipsis:not(button)')
         // Measure text fragments directly. Button height also includes padding, borders and icons.
-        const multiline = el.matches('button:not(.tree-link,.role-toggle,.choice,.thread), .hub h2, .role-toggle strong') &&
+        const multiline = el.matches('button:not(.tree-link,.role-toggle,.choice,.thread,.progress-note), .hub h2, .role-toggle strong') &&
           [...el.childNodes].some(node => {
             if (node.nodeType !== Node.TEXT_NODE || !node.textContent.trim()) return false
             const range = document.createRange()
@@ -429,6 +458,21 @@ try {
         if (rect.right > innerWidth + 1 || rect.left < -1 || overflow || multiline)
           issues.push([el.className, el.textContent.trim().slice(0,35), el.clientWidth, el.scrollWidth, el.clientHeight])
       }
+      const line = document.querySelector('.quota-line')?.getBoundingClientRect()
+      if (line) {
+        const extensions = [...document.querySelectorAll('.branch > .extension')]
+        const branches = [...document.querySelectorAll('.branch > svg:first-child')].map(svg => svg.getBoundingClientRect())
+        for (const [index, segment] of extensions.entries()) {
+          const box = segment.getBoundingClientRect()
+          if (Math.abs(box.top - branches[index].bottom) > 1 ||
+              Math.abs(box.bottom - branches[index + 1].top) > 1 ||
+              Math.abs(box.left - line.left) > 0.5) issues.push(['Branch gap', index, box.height])
+        }
+        const bottom = document.querySelector('.hub').getBoundingClientRect().bottom
+        if (Math.abs(bottom - line.top) > 1 || Math.abs(line.bottom - branches[0].top) > 1 ||
+            branches.length !== 5 || branches.some(branch => Math.abs(branch.left - line.left) > 0.5))
+          issues.push(['Hub connector', bottom, line.top, line.bottom, branches[0].top])
+      }
       return issues
     }, lang)
     assert.deepEqual(problems, [], [tag, theme, width, view].join(' ') + JSON.stringify(problems))
@@ -436,7 +480,7 @@ try {
     if (shots && width === 320 && ['en-US', 'ja-JP'].includes(tag)) await shoot([lang,view,theme].join('-'))
   }
   for (const [tag, lang, hub, decision] of matrix) {
-    await p.evaluate(tag => { window.orca.locale = tag }, tag)
+    await p.evaluate(tag => { window.orca.locale = tag; window.dispatchEvent(new Event('languagechange')) }, tag)
     await p.waitForFunction(hub => document.querySelector('.hub h2')?.textContent === hub, hub)
     await p.waitForFunction(lang => document.documentElement.lang === lang, lang)
     for (const theme of ['light', 'dark']) {
@@ -464,11 +508,35 @@ try {
             assert.ok(await native.locator('[data-action=nativeCopy]').isEnabled())
           }
           if (view === 'config') {
+            if (tag === 'zh-CN' && theme === 'light' && width === 300)
+              assert.equal(await p.locator('.section-body:visible').count(), 1)
+            await click('[data-action=sections][data-value=close]')
+            assert.equal(await p.locator('.section-body:visible').count(), 0)
+            await layout('collapsed', tag, lang, theme, width)
+            await click('[data-action=section][data-value=github]')
+            await p.evaluate(() => refresh(true))
+            assert.equal(await p.locator('.section-body:visible').count(), 1)
+            assert.equal(await p.locator('#githubRepos optgroup').count(), 2)
+            await p.fill('#githubFilter', 'TOOL')
+            assert.equal(await p.textContent('#githubCount'), '1 / 2')
+            assert.equal(await p.locator('#githubRepos optgroup option:not([hidden])').count(), 1)
+            await layout('filtered', tag, lang, theme, width)
+            await p.fill('#githubFilter', '')
+            await click('[data-action=sections][data-value=open]')
+            assert.equal(await p.locator('.section-body:visible').count(), 7)
             assert.equal(await p.locator('select#githubRepos option[value="demo/board"]').count(), 1)
             assert.equal(await p.locator('[data-action=saveGithub]').count(), 0)
           }
           await layout(view, tag, lang, theme, width)
           if (view === 'map') {
+            assert.match(await p.textContent('.quota'), /5\/5/)
+            if (tag === 'zh-CN' && width === 320) await shoot('connector-' + theme)
+            await click('[data-action=heatSource][data-value=pr]')
+            await p.waitForSelector('.heat-card .trend')
+            await p.evaluate(() => refresh(true))
+            assert.equal(await p.getAttribute('[data-value=pr]', 'aria-pressed'), 'true')
+            await layout('pr', tag, lang, theme, width)
+            await click('[data-action=heatSource][data-value=orders]')
             const card = p.locator('.trend')
             await card.focus()
             for (const [key, range] of [['Enter', '30d'], ['Space', 'all'], ['Enter', 'today'], ['Space', '7d']]) {
@@ -519,8 +587,19 @@ try {
           } else assert.equal(await p.locator('main.guide').count(), 1)
           await layout(view, tag, lang, theme, width)
           if (view === 'connected') {
+            if (tag === 'zh-CN' && theme === 'light' && width === 300) {
+              await click('[data-action=sections][data-value=close]')
+              await click('[data-action=section][data-value=github]')
+              await p.fill('#githubFilter', 'org')
+              const timer = await p.evaluate(() => botTimer)
+              await p.waitForFunction(id => botTimer !== id, timer, { timeout: 8000 })
+              assert.equal(await p.locator('.section-body:visible').count(), 1)
+              assert.equal(await p.inputValue('#githubFilter'), 'org')
+              await p.fill('#githubFilter', '')
+              await click('[data-action=sections][data-value=open]')
+            }
             await tab('loop')
-            assert.equal(await p.locator('.anomalies button').count(), 4)
+            assert.equal(await p.locator('.anomalies button').count(), 8)
             await layout('reconcile', tag, lang, theme, width)
             if (tag === 'zh-CN' && theme === 'light' && width === 300) {
               const native = p.locator('.native-card')
@@ -540,6 +619,13 @@ try {
             }
             await tab('map')
             await click('.role-toggle[data-value=reviewer]')
+            const progress = p.locator('#threads-reviewer .progress-note')
+            assert.match(await p.textContent('#threads-reviewer .thread-time'), /1h 12m.*12m/)
+            assert.equal(await progress.locator('span').evaluate(el => el.scrollWidth > el.clientWidth), true)
+            await progress.click()
+            await layout('progress', tag, lang, theme, width)
+            assert.equal(await progress.locator('span').evaluate(el => el.scrollWidth <= el.clientWidth), true)
+            await progress.click()
             await click('#threads-reviewer [data-action=steer]')
             await p.fill('[name=steer]', '<img src=x> ' + 'x'.repeat(150))
             await p.evaluate(() => refresh(true))
@@ -556,12 +642,45 @@ try {
             await p.waitForFunction(() => !busy && document.querySelector('main.guide'))
           }
         }
+        const [localLabel, remoteLabel] = {
+          'zh-CN': ['本机', '远端'], en: ['Local', 'Remote'], ja: ['ローカル', 'リモート']
+        }[lang]
+        for (const remote of [false, true]) {
+          for (const stale of [false, true]) {
+            const name = stale ? 'Studio <img src=x> ' + 'long'.repeat(25) : 'Build'
+            const environment = remote ? (stale ? 'Host "<img>" ' + 'lab'.repeat(20) : 'Lab') : null
+            const expected = (remote ? remoteLabel + ' · ' + environment : localLabel) + ' · ' + name
+            scenario = { stale, attachedBot: { botId: 'fixture', mode: 'workflow', name, environment,
+              transport: remote ? 'remote-items' : 'local-file' } }
+            await p.evaluate(() => refresh(true))
+            await checkBrand()
+            assert.ok(await badge.evaluate((node, original) => node === original, originalBadge))
+            assert.equal(await badge.textContent(), expected)
+            assert.equal(await badge.getAttribute('title'), expected)
+            assert.equal(await p.locator('header img').count(), 0)
+            assert.equal(await p.evaluate(() => document.documentElement.scrollWidth), width)
+            assert.equal(await badge.evaluate(el => el.scrollWidth > el.clientWidth), stale)
+            if (stale) {
+              const sync = brand.locator('.sync-status')
+              assert.ok(await sync.isVisible())
+              assert.equal(await sync.getAttribute('title'), await sync.textContent())
+              assert.equal(await sync.locator('svg').isVisible(), width <= 355)
+            }
+            if (shots && tag !== 'fr-FR' && (width === 300 || width === 380)) {
+              const file = [lang, theme, width, remote ? 'remote' : 'local', stale ? 'long' : 'short'].join('-')
+              await p.locator('header').screenshot({ path: join(shots, file + '.png'), animations: 'disabled' })
+            }
+          }
+        }
         scenario = null
         await p.evaluate(() => refresh(true))
+        assert.ok(await badge.isHidden())
+        assert.equal(await badge.textContent(), '')
+        assert.equal(await badge.getAttribute('title'), '')
         await tab('map')
       }
     }
-    console.log(tag, '→', lang, 'DPR', deviceScaleFactor, 'Map/Loop/native multi-select/Config/dialog/local + remote guide/preview/connected/steer/reconcile, light + dark, 300/320/380 PASS')
+    console.log(tag, '→', lang, 'DPR', deviceScaleFactor, 'Local + remote attribution, Map/connector/PR/Loop/native multi-select/Config/filter/dialog/local + remote guide/preview/connected/progress/steer/reconcile, light + dark, 300/320/380 PASS')
   }
   // Switch languages while editing. No submit, setting change or live webhook is needed.
   await tab('loop')
@@ -592,16 +711,33 @@ try {
   assert.deepEqual(await hubAnimations(), ['hubBeacon', 'hubSpin'])
   assert.ok((await animations()).includes('downstream'))
   assert.ok((await animations()).includes('ripple'))
+  const resets = await p.evaluate(async () => {
+    const frame = () => new Promise(requestAnimationFrame)
+    await frame()
+    const before = document.getAnimations().filter(a => a instanceof CSSAnimation).map(a => [a, a.currentTime])
+    const thread = Object.values(state.roleThreads).flat().find(t => t.kind === 'worker' && t.state === 'working')
+    const title = thread.title
+    thread.title += ' <img>'
+    render()
+    await frame()
+    await frame()
+    const after = document.getAnimations()
+    thread.title = title
+    render()
+    return before.filter(([a, t]) => !after.includes(a) || a.currentTime <= t).map(([a]) => a.animationName)
+  })
+  assert.deepEqual(resets, [])
   const checkFrames = () =>
     p.locator('.role-card').evaluateAll((cards) =>
       cards.map((card) => {
         const svg = card.querySelector('[data-robot]')
-        const animations = svg.getAnimations({ subtree: true })
+        const robot = card.querySelector('.robot-layers')
+        const animations = robot.getAnimations({ subtree: true })
         const working = card.classList.contains('is-working')
         const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches
         if (working && !reduced) {
-          const layers = svg.querySelectorAll('[class]')
-          if (layers.length < 3 || [...layers].some((layer) => layer.getAnimations().length !== 1))
+          const layers = robot.querySelectorAll('svg[class], .blink, .wave, .echo, .signal, .glint')
+          if (animations.length < 3 || [...layers].some((layer) => layer.getAnimations().length !== 1))
             throw Error('Missing animated layer: ' + svg.dataset.robot)
           const poses = new Set()
           const layerPoses = animations.map(() => new Set())
@@ -645,7 +781,7 @@ try {
   await tab('map')
   await click('.role-toggle[data-value=scheduler]')
   await click('#threads-scheduler button:has-text("前往接入 Orca Bot →")')
-  await p.waitForSelector('main.config > #bot:first-child')
+  await p.waitForSelector('main.config > #bot')
   assert.equal(await p.evaluate(() => window.scrollY), 0)
   await tab('map')
   await click('.role-toggle[data-value=scheduler]')
@@ -739,7 +875,7 @@ try {
   await p.setViewportSize({ width: 320, height: 750 })
   const checkHookDisabled = async () => {
     for (const selector of ['#url', '[data-action=saveHook]', '[data-action=testHook]'])
-      assert.ok(await p.locator('#bot #webhook ' + selector).isDisabled())
+      assert.ok(await p.locator('#webhook ' + selector).isDisabled())
   }
   await checkHookDisabled()
   for (const role of ['planner', 'acceptance'])
@@ -747,6 +883,7 @@ try {
   const schedulerBefore = (await requests['factory.snapshot']()).config.roles.scheduler
   await p.selectOption('[data-role="developer"] [name=agent]', 'codex')
   await p.selectOption('[data-role="developer"] [name=hard]', 'high')
+  await click('[data-action=sections][data-value=close]')
   await click('.save')
   await p.waitForSelector('#toast:has-text("已保存配置")')
   assert.deepEqual((await requests['factory.snapshot']()).config.roles.scheduler, schedulerBefore)
@@ -781,11 +918,13 @@ try {
   await p.waitForSelector('[data-action="demo"]')
   assert.equal((await requests['factory.snapshot']()).orders.length, 0)
   await tab('config')
+  await click('[data-action=sections][data-value=open]')
   await click('[data-action="bots"]')
   await click('#bot .manual summary')
   await click('[data-action="attach"]')
   await p.waitForSelector('#bot small:has-text("已接入 · 演练")')
-  assert.doesNotMatch(await p.locator('header').textContent(), /演练|只读观测|完整工作流/)
+  assert.equal(await badge.textContent(), '本机 · 演练')
+  assert.doesNotMatch(await p.locator('header').textContent(), /只读观测|完整工作流/)
   assert.match(await p.locator('[data-role=scheduler]').textContent(), /已跟随：演练 · antigravity/)
   await p.evaluate(() => {
     Object.defineProperty(navigator, 'clipboard', {
@@ -796,15 +935,17 @@ try {
       }
     })
   })
+  await click('[data-action=copyRule]')
+  assert.equal(await p.evaluate(() => window.copied), 'Relaypod 调度唤醒')
   await click('[data-action=copy][data-value=cli]')
   assert.match(await p.evaluate(() => window.copied), /--bot smoke/)
   await click('[data-action=copy][data-value=steps]')
   assert.match(await p.evaluate(() => window.copied), /SOUL.md.*MEMORY.md/)
   assert.equal(await p.locator('.save').count(), 1)
   await checkHookDisabled()
-  assert.equal(await p.getByRole('heading', { name: '接入 Orca Bot', exact: true }).count(), 1)
+  assert.equal(await p.getByRole('heading', { name: /^接入 Orca Bot/ }).count(), 1)
   assert.equal(await p.getByRole('heading', { name: '调度 Bot', exact: true }).count(), 0)
-  const summary = p.locator('main > #bot:first-child .manual + #webhook + #github + details summary')
+  const summary = p.locator('#bot .manual + details summary')
   assert.match(await p.locator('#github').textContent(), /接入完整工作流 Bot/)
   assert.equal(await summary.textContent(), '无侵入接入步骤')
   assert.equal(await summary.evaluate((el) => getComputedStyle(el, '::after').content), 'none')
@@ -849,6 +990,10 @@ try {
   await p.selectOption('#githubRepos', 'org/repo')
   assert.equal(await p.inputValue('#githubRepo'), 'org/repo')
   await p.fill('#githubRepo', 'org/custom')
+  await p.fill('#githubFilter', 'aaaa')
+  assert.equal(await p.textContent('#githubCount'), '0 / 3')
+  assert.equal(await p.inputValue('#githubRepo'), 'org/custom')
+  await p.fill('#githubFilter', '')
   assert.equal(await p.inputValue('#githubRepos'), '')
   await p.fill('#githubRepo', 'ORG/REPO')
   assert.equal(await p.inputValue('#githubRepos'), 'org/repo')
@@ -886,17 +1031,17 @@ try {
   )
   await p.setViewportSize({ width: 320, height: 750 })
   const url = 'https://example.test/smoke'
-  assert.ok(await p.locator('#bot [data-action=testHook]').isDisabled())
+  assert.ok(await p.locator('#webhook [data-action=testHook]').isDisabled())
   await p.getByPlaceholder('从 Orca 复制 URL').fill(url)
-  await click('#bot [data-action=saveHook]')
+  await click('#webhook [data-action=saveHook]')
   await p.waitForSelector('#bot small:has-text("已接入 · 演练 · 完整工作流 · Webhook 已加密保存")')
   assert.equal(secrets.get('scheduler-webhook-smoke'), url)
   assert.equal(await p.inputValue('#url'), '')
   assert.deepEqual(deliveries, [])
-  await click('#bot [data-action=testHook]')
+  await click('#webhook [data-action=testHook]')
   await p.waitForSelector('#toast:has-text("Webhook 已接收测试")')
   assert.deepEqual(deliveries, [{ url, intent: 'test' }])
-  console.log('Unified Bot card, expanded guide, disabled states, Webhook save and simulated test PASS')
+  console.log('Bot and Webhook sections, expanded guide, disabled states, Webhook save and simulated test PASS')
   const path = join(dir, '.orca', 'bots', 'other-folder')
   mkdirSync(path, { recursive: true })
   writeFileSync(join(path, 'bot.json'), JSON.stringify({ id: 'other' }))
@@ -946,7 +1091,7 @@ try {
       assert.ok(await p.locator('.focus-notice').evaluate((el) => el.scrollWidth <= el.clientWidth))
       await back()
       await click('[data-action=chooseBot]')
-      await p.waitForSelector('main.config > #bot:first-child')
+      await p.waitForSelector('main.config > #bot')
       await checkBrand()
       assert.equal(await p.evaluate(() => window.scrollY), 0)
       assert.equal(await p.inputValue('[name=botId]'), 'other')
@@ -979,6 +1124,7 @@ try {
       assert.ok((await animations()).includes('examine'))
       // Only the reviewer has a running Worker. The Bot chat and pending approval are idle.
       assert.deepEqual(await checkFrames(), [false, false, false, true, false])
+      assert.match(await p.textContent('.quota'), /1\/2/)
       assert.equal(await p.locator('.flow.spur').count(), 1)
       assert.equal(await p.evaluate(() => document.documentElement.scrollWidth), width)
       await checkContrast()
@@ -999,7 +1145,8 @@ try {
       )
       await click('.role-toggle[data-value=reviewer]')
       await tab('loop')
-      assert.equal(await p.locator('.bot-ticket').count(), 2)
+      assert.equal(await p.locator('.bot-ticket').count(), 1)
+      assert.equal(await p.locator('#building .ticket').count(), 1)
       assert.equal(await p.evaluate(() => document.documentElement.scrollWidth), width)
       await checkContrast()
     }
@@ -1023,8 +1170,11 @@ try {
     '--subject', 'Relaypod Steer', '--body', 'Check logs', '--json']])
   await click('#threads-reviewer .thread')
   await p.waitForSelector('#toast:has-text("已切换至对应线程")')
+  await tab('config')
+  await click('[data-action=section][data-value=roles]')
+  await tab('map')
   await click('#threads-reviewer [data-action=role]')
-  await p.waitForSelector('main.config [data-role=reviewer]')
+  await p.waitForSelector('main.config [data-role=reviewer]:focus')
   await tab('map')
   await click('[data-action="adopt"]')
   await p.waitForSelector('main.loop .tree-link')
@@ -1072,6 +1222,9 @@ try {
       for (const width of [300, 320, 380]) {
         await p.setViewportSize({ width, height: 780 })
         assert.equal(await p.evaluate(() => document.documentElement.scrollWidth), width, view)
+        if (view.startsWith('config-')) {
+          assert.ok(await p.locator('.remote-skill').evaluate(el => el.open && el.scrollWidth <= el.clientWidth), view)
+        }
         assert.equal(await p.locator('img').count(), 0)
         await checkContrast()
         await checkBrand()
@@ -1135,11 +1288,31 @@ try {
   await p.waitForSelector('#url:focus')
   for (const name of ['map', 'loop', 'config']) {
     await tab(name)
-    if (name === 'loop') await p.waitForSelector('.decision .question:has-text("通过")')
+    if (name === 'loop') {
+      await p.waitForSelector('.decision .question:has-text("通过")')
+      await p.evaluate(() => refresh(true))
+      await click('[data-action=new]')
+      await p.waitForSelector('dialog [name=repoId]')
+      await p.selectOption('dialog [name=repoId]', 'repo')
+      assert.equal(await p.locator('dialog img').count(), 0)
+      await click('dialog [data-action=close]')
+    }
     if (name === 'config') {
       await p.waitForSelector('.readiness :text("已内嵌唤醒规则")')
       assert.equal(await p.locator('[name=model] option[value=remote-model]').count(), 4)
-      await click('#bootstrap summary')
+      await click('#bootstrap details:not(.remote-skill) summary')
+      for (const lang of ['zh-CN', 'en', 'ja']) {
+        await p.evaluate(async lang => { window.orca.locale = lang; await refresh(true) }, lang)
+        await p.waitForFunction(lang => document.documentElement.lang === lang, lang)
+        const skill = p.locator('#bootstrap .remote-skill')
+        assert.equal(await skill.getAttribute('open'), null)
+        await click('.remote-skill summary')
+        await p.waitForSelector('[data-action=copyRemoteSkill]:visible')
+        await remoteWidths(name + '-' + lang)
+        await click('.remote-skill summary')
+        console.log('Expanded remote Skill', lang, 'dark/light 300/320/380 PASS')
+      }
+      continue
     }
     await remoteWidths(name)
   }

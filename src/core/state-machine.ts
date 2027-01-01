@@ -116,7 +116,7 @@ export type FactoryEvent =
     })
   | (Meta & { type: 'bind'; dispatchId: string })
   | (Meta & { type: 'fail'; kind: Exclude<FailureKind, 'review_rejected'>; summary: string })
-  | (Meta & { type: 'reconcile'; kind: ReconcileAnomaly['kind']; action: 'needs-you' | 'planned' })
+  | (Meta & { type: 'reconcile'; kind: ReconcileAnomaly['kind']; action: 'needs-you' | 'planned' | 'complete' | 'cancel' })
   | (Meta & { type: 'submit'; sha: string })
   | Review
   | (Meta & { type: 'link-item'; item: number })
@@ -344,7 +344,7 @@ export function transition(state: FactoryState, event: FactoryEvent): FactorySta
     case 'reconcile': {
       check((order.stage === 'building' || order.stage === 'proving') &&
         (event.kind === 'missing_worktree' || (event.kind === 'stale_dispatch' && executionDispatch(order))) &&
-        ['planned', 'needs-you'].includes(event.action), '对账操作无效')
+        ['planned', 'needs-you', 'complete', 'cancel'].includes(event.action), '对账操作无效')
       const previous = { dispatchId: order.dispatchId, worktreeId: workspaceOf(order), candidateSha: order.candidateSha }
       // A missing tree invalidates queued delivery. Keep the verdicts as history,
       // but require a fresh candidate and independent checks before readmission.
@@ -353,7 +353,18 @@ export function transition(state: FactoryState, event: FactoryEvent): FactorySta
         reopen(order)
         order.retryPath = 'A'
       }
-      if (event.action === 'planned') {
+      if (event.action === 'complete' || event.action === 'cancel') {
+        // Owner archival is a ledger operation only. Never issue a merge or a new approval.
+        delete order.dispatchId
+        delete order.retryPath
+        if (event.action === 'complete') {
+          order.stage = 'merged'
+          order.mergedAt = at
+        } else {
+          order.stage = 'canceled'
+          order.cancelledAt = at
+        }
+      } else if (event.action === 'planned') {
         reopen(order)
         order.stage = 'planned'
         order.autoRetries = 0

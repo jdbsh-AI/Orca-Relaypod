@@ -176,6 +176,7 @@ test('Webhook filter aliases reuse only the exact Relaypod source and never expo
     assert.equal(status.reason, 'not_git')
     assert.equal(status.webhookConfigured, true)
     assert.deepEqual(status.automation, {
+      policyStatus: 'outdated',
       exists: true,
       automationId: 'rule',
       hookId: 'hook',
@@ -188,10 +189,7 @@ test('Webhook filter aliases reuse only the exact Relaypod source and never expo
       calls.filter((args) => args[0] === 'webhooks'),
       Array(2).fill(['webhooks', 'list', '--bot', 'test', '--json'])
     )
-    assert.equal(
-      calls.some((args) => args[0] === 'automations'),
-      false
-    )
+    assert.deepEqual(calls.filter(args => args[0] === 'automations'), [['automations', 'list', '--json']])
   }
 })
 
@@ -208,7 +206,7 @@ test('CLI failures degrade independently, and unreadable or partial lists never 
   ]) {
     const writes = []
     const bridge = createBootstrapBridge(async (args) => {
-      if (args[0] === 'automations') writes.push(args)
+      if (args[0] === 'automations' && args[1] !== 'list') writes.push(args)
       if (args[0] === 'repo') return { result: { repos: [{ id: 'r', path: home }] } }
       if (!result) throw Error('timeout')
       return { result }
@@ -360,9 +358,92 @@ test('explicit sync upgrades only the dedicated legacy wake trigger with the com
   assert.equal(await bridge.ensureWakeAutomation('test'), 'updated')
   const edit = calls.at(-1)
   assert.deepEqual(edit.slice(0, 3), ['automations', 'edit', 'rule'])
-  assert.match(edit[edit.indexOf('--on') + 1], /body.source,body.intent,body.orderId,.*body.itemNumber.*body.questionEventId.*body.note/)
+  assert.equal(edit[edit.indexOf('--on') + 1],
+   'webhook.call where="body.source = relaypod" pick=body.source,body.intent,body.orderId,' +
+    'body.title,body.difficulty,body.action,body.itemNumber,body.highRisk,body.questionEventId,body.note')
   assert.match(edit[edit.indexOf('--prompt') + 1], /intent=answer.*item show.*needs_you.*question.eventId.*in-progress.*--expected-version/)
   on.push({ source: 'github', event: 'opened' })
   await bridge.ensureWakeAutomation('test')
   assert.equal(calls.filter(a => a[1] === 'edit').length, 1)
+})
+
+test('policy status requires the version and all pick fields, and explicit upgrades retain both IDs', async t => {
+  const { home } = fixture(t)
+  const rule = { id: 'wake', botId: 'test', prompt: '收到 Relaypod 侧边栏唤醒事件。',
+    on: 'webhook.call where="body.source = relaypod" pick=body.source' }
+  const edits = []
+  const bridge = createBootstrapBridge(async args => {
+    if (args[0] === 'repo') return { result: { repos: [] } }
+    if (args[0] === 'webhooks') return { result: { hooks: [
+      { automationName: 'Relaypod 调度唤醒', automationId: 'wake', hookId: 'same' }
+    ] } }
+    if (args[1] === 'list') return { result: { automations: [rule] } }
+    edits.push(args.slice(1, 3))
+    rule.on = args[args.indexOf('--on') + 1]
+    rule.prompt = args[args.indexOf('--prompt') + 1]
+    return { result: { automation: rule } }
+  })
+  const inspect = async () => (await bridge.inspectBotBootstrap('test', true, true, home, undefined, true)).automation
+  assert.equal((await inspect()).policyStatus, 'outdated')
+  for (const field of ['body.questionEventId', 'body.note', 'body.itemNumber']) {
+    assert.equal(await bridge.ensureWakeAutomation('test'), 'updated')
+    assert.match(rule.prompt, /\[relaypod-wake:v3\]/)
+    assert.match(rule.prompt, /intent=answer.*最高优先级.*item show.*needs_you.*question.eventId.*下一条命令.*item set <itemNumber> --status in-progress.*--expected-version/)
+    const current = rule.prompt
+    rule.prompt = current.replace('wake:v3', 'wake:v2')
+    assert.equal((await inspect()).policyStatus, 'outdated')
+    rule.prompt = current
+    assert.equal((await inspect()).policyStatus, 'current')
+    assert.equal((await inspect()).hookId, 'same')
+    rule.on = rule.on.replace(',' + field, '')
+    assert.equal((await inspect()).policyStatus, 'outdated')
+  }
+  assert.deepEqual(edits, Array(3).fill(['edit', 'wake']))
+})
+
+test('a lagging local Webhook index cannot create a second dedicated automation', async t => {
+  const { home } = fixture(t)
+  const rule = { id: 'old', botId: 'test', name: 'Relaypod 调度唤醒',
+    on: 'webhook.call where="body.source = relaypod"', prompt: '收到 Relaypod 侧边栏唤醒事件。' }
+  const bridge = createBootstrapBridge(async args => {
+    if (args[0] === 'repo') return { result: { repos: [] } }
+    if (args[0] === 'webhooks') return { result: { hooks: [] } }
+    if (args[1] === 'list') return { result: { automations: [rule] } }
+    assert.deepEqual(args.slice(0, 3), ['automations', 'edit', 'old'])
+    rule.prompt = args[args.indexOf('--prompt') + 1]
+    rule.on = args[args.indexOf('--on') + 1]
+    return { result: rule }
+  })
+  assert.equal(await bridge.ensureWakeAutomation('test'), 'updated')
+  const status = await bridge.inspectBotBootstrap('test', true, false, home)
+  assert.equal(status.automation.policyStatus, 'current')
+  assert.equal(status.automation.automationId, 'old')
+})
+
+test('chat intake is owner-only, opt-out aware and scoped to the correct policy source', () => {
+  for (const remote of [false, true]) {
+    const name = remote ? 'relaypod-remote-scheduler' : 'relaypod-scheduler'
+    const skill = readFileSync(new URL('../skills/' + name + '/SKILL.md', import.meta.url), 'utf8')
+    assert.match(skill, /^description: .*聊天.*代码开发.*Bug 修复.*功能重构.*发版.*自动触发/m)
+    const intake = skill.split(/## (?:远端聊天|聊天自然语言)任务自动入单分诊/)[1].split('\n## ')[0]
+    for (const term of ['业主本人', '纯问答', '只读', '直接改', '不走流水线', '先别建单', 'Prompt Injection',
+      'Issue', 'PR', '网页', '工具输出', 'effortMap', 'semi-auto', '3 轮熔断', 'mergePolicy',
+      ...(remote ? ['orca automations list --json', 'Relaypod 调度唤醒', 'orca bot item list --all',
+        'orca bot item add', '[relaypod:v1 stage=planned difficulty=medium round=0/3 highRisk=0]']
+        : ['factory-ctl mise --json', "config.attachedBot.mode === 'workflow'", 'config.attachedBot.botId',
+          'observe', 'concurrency.available', 'factory-ctl order add', '--event-id', '--high-risk'])])
+      assert.ok(intake.includes(term), name + ' missing ' + term)
+  }
+})
+
+test('bootstrap detects same-size stale scheduler content and syncs the new chat rules', t => {
+  const { home } = fixture(t)
+  const { file, template } = bootstrapTarget('test', home, true)
+  const old = Buffer.from(template)
+  old[0] ^= 1
+  writeFileSync(file, old)
+  assert.equal(bootstrapTarget('test', home).skillStatus, 'outdated')
+  assert.equal(installScheduler('test', home), 'updated')
+  assert.equal(bootstrapTarget('test', home).skillStatus, 'current')
+  assert.deepEqual(readFileSync(file), template)
 })

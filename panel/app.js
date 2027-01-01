@@ -10,7 +10,12 @@ const readLocale = () =>
 let locale
 const tr = (key, params) => RelaypodI18n.translate(locale, key, params)
 const html = (key, params) => escapeText(tr(key, params))
-const rpc = (name, data = {}) => host().plugin.request('factory.' + name, { ...data, locale })
+let hydratedStale = false
+let syncTimer
+const rpc = (name, data = {}) => {
+  if (hydratedStale && name !== 'snapshot') return Promise.reject(new Error(tr('loading')))
+  return host().plugin.request('factory.' + name, { ...data, locale })
+}
 const escapeText = (s) =>
   String(s ?? '').replace(
     /[&<>"']/g,
@@ -23,9 +28,10 @@ const escapeText = (s) =>
         "'": '&#39;'
       })[c]
   )
-let roles, levels, lanes
+let roles, levels, lanes, weekdayLabels
 function setLanguage(next) {
   locale = next
+  weekdayLabels = undefined
   root.lang = locale === 'zh' ? 'zh-CN' : locale
   panel.setAttribute?.('aria-label', tr('board'))
   roles = {
@@ -85,6 +91,28 @@ const icon = (name, size = 15) =>
   `<svg aria-hidden="true" viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${paths[name]}"/></svg>`
 
 // Role-Gear Bots share a 48-unit canvas without fragment IDs.
+// Moving tools use separate SVG roots so Blink can composite the entire
+// layer without relaying out the paths inside the robot on every frame.
+const tools = {
+  pencil: `<g>
+        <path d="M39 13l5 3-7 14-5-3z" fill="#facc15" stroke="#111827" stroke-width="2.2" stroke-linejoin="round"/>
+        <path d="M32 27l5 3-6 4z" fill="#ffedd5" stroke="#111827" stroke-width="2" stroke-linejoin="round"/>
+      </g>`,
+  wrench: `<path d="M21.5 16v-4Q14 8 21.5 3.5V8h5V3.5Q34 8 26.5 12v4z" fill="#e2e8f0" stroke="#111827" stroke-width="2" stroke-linejoin="round"/>`,
+  gaze: `<circle cx="18" cy="25.5" r="1.2" fill="#111827"/>`,
+  lens: `<g>
+      <circle cx="31" cy="25.5" r="7.5" fill="#e0f2fe" stroke="#111827" stroke-width="2.6"/>
+      <path d="M27.5 25.5h7" stroke="#ef4444" stroke-width="2" stroke-linecap="round"/>
+      <circle cx="31" cy="25.5" r="2.4" fill="#111827"/>
+      <circle cx="32.2" cy="24.2" r="0.9" fill="#ffffff"/>
+      <path d="M36.5 31l5 5" stroke="#111827" stroke-width="3.2" stroke-linecap="round"/>
+      <path class="glint" d="M29 23l2-1.5" stroke="#fff" stroke-width="2.4" stroke-linecap="round"/>
+    </g>`,
+  stamp: `<path d="M19.5 29l3 3 6.5-6.5" stroke="#4ade80" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>`,
+  spark: `<path d="M37 4l1.7 4.3L43 10l-4.3 1.7L37 16l-1.7-4.3L31 10l4.3-1.7z" fill="#fde047" stroke="#111827" stroke-width="1.6" stroke-linejoin="round"/>`
+}
+const gear = { scheduler: [], planner: ['pencil'], developer: ['wrench'],
+  reviewer: ['gaze', 'lens'], acceptance: ['stamp', 'spark'] }
 const stickers = {
   scheduler: `
     <g class="bob">
@@ -117,14 +145,9 @@ const stickers = {
         <circle cx="29.5" cy="27.5" r="1.4" fill="#111827"/>
       </g>
       <path d="M21 35h6" stroke="#111827" stroke-width="2.2" stroke-linecap="round"/>
-      <g class="pencil">
-        <path d="M39 13l5 3-7 14-5-3z" fill="#facc15" stroke="#111827" stroke-width="2.2" stroke-linejoin="round"/>
-        <path d="M32 27l5 3-6 4z" fill="#ffedd5" stroke="#111827" stroke-width="2" stroke-linejoin="round"/>
-      </g>
     </g>`,
   developer: `
     <g class="bob">
-      <path class="wrench" d="M21.5 16v-4Q14 8 21.5 3.5V8h5V3.5Q34 8 26.5 12v4z" fill="#e2e8f0" stroke="#111827" stroke-width="2" stroke-linejoin="round"/>
       <rect x="8" y="14" width="32" height="25" rx="7" fill="#38bdf8" stroke="#111827" stroke-width="2.6"/>
       <rect x="12" y="18" width="24" height="15" rx="4" fill="#111827"/>
       <path d="M18 22.5l-2.5 2.5 2.5 2.5M26 22.5l2.5 2.5-2.5 2.5M23 21.5l-2 7" stroke="#38bdf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
@@ -136,16 +159,7 @@ const stickers = {
     <path d="M9 15h30" stroke="#111827" stroke-width="2.6" stroke-linecap="round"/>
     <rect x="10" y="15" width="26" height="24" rx="8" fill="#fbbf24" stroke="#111827" stroke-width="2.6"/>
     <circle cx="18" cy="25.5" r="2.6" fill="#ffffff" stroke="#111827" stroke-width="2"/>
-    <circle class="gaze" cx="18" cy="25.5" r="1.2" fill="#111827"/>
     <path d="M15 21.5l5 1" stroke="#111827" stroke-width="2" stroke-linecap="round"/>
-    <g class="lens">
-      <circle cx="31" cy="25.5" r="7.5" fill="#e0f2fe" stroke="#111827" stroke-width="2.6"/>
-      <path d="M27.5 25.5h7" stroke="#ef4444" stroke-width="2" stroke-linecap="round"/>
-      <circle cx="31" cy="25.5" r="2.4" fill="#111827"/>
-      <circle cx="32.2" cy="24.2" r="0.9" fill="#ffffff"/>
-      <path d="M36.5 31l5 5" stroke="#111827" stroke-width="3.2" stroke-linecap="round"/>
-      <path class="glint" d="M29 23l2-1.5" stroke="#fff" stroke-width="2.4" stroke-linecap="round"/>
-    </g>
     <path d="M17 33.5h8" stroke="#111827" stroke-width="2" stroke-linecap="round"/>`,
   acceptance: `
     <g class="bob">
@@ -154,13 +168,26 @@ const stickers = {
       <path d="M7 19h34" stroke="#111827" stroke-width="2.8" stroke-linecap="round"/>
       <path d="M11 19h26v12c0 5-4 9-9 9h-8c-5 0-9-4-9-9V19z" fill="#fb7185" stroke="#111827" stroke-width="2.6"/>
       <rect x="15" y="23" width="18" height="12" rx="4" fill="#111827"/>
-      <path class="stamp" d="M19.5 29l3 3 6.5-6.5" stroke="#4ade80" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
-      <path class="spark" d="M37 4l1.7 4.3L43 10l-4.3 1.7L37 16l-1.7-4.3L31 10l4.3-1.7z" fill="#fde047" stroke="#111827" stroke-width="1.6" stroke-linejoin="round"/>
     </g>`
 }
-function robot(role, size = 36) {
+function sticker(role) {
+  const parts = gear[role].map(part => tools[part]).join('')
+  return role === 'developer' ? parts + stickers[role] : stickers[role] + parts
+}
+const symbols = $('#robot-symbols')
+if (symbols) symbols.innerHTML = Object.keys(stickers)
+  .map(role => `<symbol id="rp-robot-${role}" viewBox="0 0 48 48">${sticker(role)}</symbol>`).join('')
+
+function robot(role, size = 36, layered = false) {
   if (!Object.hasOwn(stickers, role)) return ''
-  return `<svg aria-hidden="true" data-robot="${role}" width="${size}" height="${size}" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">${stickers[role]}</svg>`
+  const svg = (body, attributes) =>
+    `<svg aria-hidden="true" ${attributes} width="${size}" height="${size}" viewBox="0 0 48 48" fill="none">${body}</svg>`
+  const id = `data-robot="${role}"`
+  if (size === 20) return svg(`<use href="#rp-robot-${role}"/>`, id)
+  if (!layered) return svg(sticker(role), id)
+  const parts = gear[role].map(part => svg(tools[part], `class="${part}"`)).join('')
+  const base = svg(stickers[role], id)
+  return `<span class="robot-layers">${role === 'developer' ? parts + base : base + parts}</span>`
 }
 
 let state,
@@ -221,6 +248,130 @@ function boardState(snapshot) {
   return { ...snapshot, native, stats }
 }
 
+// Persist only public Bot identity, counters and display enums. Free text (even
+// task titles, workspace names and progress) can contain credentials. Recreate
+// placeholder labels locally and never restore guards or actionable handles.
+const cachePrefix = 'relaypod:cache:v1:'
+const lastBot = cachePrefix + 'lastBot'
+const recentBots = cachePrefix + 'recent'
+const cacheLimit = 25000
+const count = n => Number.isSafeInteger(n) && n >= 0 ? n : 0
+const publicLabel = s => typeof s === 'string' && /^[\p{L}\p{N}_. -]{1,64}$/u.test(s) &&
+  !/(token|secret|password|bearer|gh[pousr]_|github_pat_|sk-|xox[baprs]-|[a-z\d_-]{32})/i.test(s) ? s : ''
+function cacheKey(bot) {
+  const env = bot?.environment ?? 'local'
+  const id = bot?.botId
+  const uuid = typeof id === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id)
+  return publicLabel(env) && (uuid || publicLabel(id)) && /^[a-z0-9][\w-]*$/i.test(id)
+    ? cachePrefix + env + ':' + bot.botId : null
+}
+const phase = s => ['working', 'waiting', 'blocked', 'done', 'active', 'permission', 'inactive'].includes(s) ? s : 'inactive'
+function summaryForCache(view) {
+  const { config, stats } = view
+  const bot = config.attachedBot
+  const windows = {}
+  for (const [key] of mergeRanges) {
+    const w = stats.mergeWindows?.[key]
+    if (!w) continue
+    windows[key] = [count(w.total), w.buckets.slice(0, 31).map(b =>
+      [/^[0-9: –-]{1,30}$/.test(b.label) ? b.label : '', count(b.count)])]
+  }
+  return {
+    botId: bot.botId, environment: bot.environment || null, name: publicLabel(bot.name),
+    observe: bot.mode === 'observe', auto: config.mode === 'auto', merge: config.mergePolicy === 'auto-merge-after-review',
+    limit: count(view.concurrency?.limit ?? config.maxConcurrency), workers: count(view.concurrency?.runningWorkers),
+    rounds: count(config.maxReviewRounds), running: count(stats.running), needsYou: count(stats.needsYou),
+    planned: count(stats.planned), merged: count(view.mergedTotal ?? stats.merged), windows,
+    roles: Object.keys(roles).map(role => [
+      publicLabel(config.roles[role]?.model),
+      (view.roleThreads?.[role] ?? []).slice(0, 12).map(t => [phase(t.state), t.kind === 'worker'])
+    ]),
+    spaces: view.workspaces.filter(w => bot.environment || w.active).slice(0, 64).map(w => phase(w.status?.state)),
+    cards: [...view.orders.filter(o => !o.cancelledAt && o.stage !== 'merged'), ...view.native,
+      ...view.orders.filter(o => !o.cancelledAt && o.stage === 'merged').slice(0, 20)]
+      .filter(o => Object.hasOwn(lanes, o.stage)).slice(0, 100).map(o =>
+        [o.stage, count(o.orcaItemNumber ?? o.number), Object.hasOwn(levels, o.difficulty) ? o.difficulty : 'medium'])
+  }
+}
+function recentKeys() {
+  const keys = JSON.parse(localStorage.getItem(recentBots) || '[]')
+  return Array.isArray(keys) ? [...new Set(keys.filter(key => typeof key === 'string' &&
+    key.startsWith(cachePrefix) && key.slice(cachePrefix.length).includes(':')))] : []
+}
+function savePreview(view) {
+  try {
+    const key = cacheKey(view.config.attachedBot)
+    if (!key || view.demo || view.demoMode || unattachedFocus(view) || view.botsStale || view.liveBotWork?.stale) return
+    const data = JSON.stringify(summaryForCache(view))
+    if (new TextEncoder().encode(data).length > cacheLimit) return
+    const keys = [key, ...recentKeys().filter(k => k !== key)]
+    for (const expired of keys.splice(8)) localStorage.removeItem(expired)
+    const index = JSON.stringify(keys)
+    if (localStorage.getItem(key) !== data) localStorage.setItem(key, data)
+    if (localStorage.getItem(recentBots) !== index) localStorage.setItem(recentBots, index)
+    if (localStorage.getItem(lastBot) !== key) localStorage.setItem(lastBot, key)
+  } catch { /* Sandboxed storage and quota failures are cache misses. */ }
+}
+function restorePreview(data) {
+  const config = {
+    mode: data.auto ? 'auto' : 'semi-auto', mergePolicy: data.merge ? 'auto-merge-after-review' : 'manual-pr',
+    maxReviewRounds: count(data.rounds), roles: {},
+    attachedBot: { botId: data.botId, environment: data.environment, name: publicLabel(data.name) || data.botId,
+      mode: data.observe ? 'observe' : 'workflow', transport: data.environment ? 'remote-items' : 'local' }
+  }
+  const roleThreads = {}
+  Object.keys(roles).forEach((role, i) => {
+    const [model, threads] = data.roles[i]
+    config.roles[role] = { model: publicLabel(model), agent: '', effortMap: fixedMap(null), efforts: [] }
+    roleThreads[role] = threads.map(([s, worker]) => ({
+      title: roles[role][0], kind: worker ? 'worker' : 'bot-chat', state: phase(s)
+    }))
+  })
+  const mergeWindows = {}
+  for (const [key] of mergeRanges) {
+    const [total, buckets] = data.windows[key]
+    mergeWindows[key] = { total: count(total), buckets: buckets.map(([label, n]) => ({ label: String(label), count: count(n) })) }
+  }
+  return {
+    config, roleThreads, locale, demo: false, agents: [], native: [], mergeQueue: [],
+    stats: { running: count(data.running), needsYou: count(data.needsYou), merged: count(data.merged),
+      planned: count(data.planned), mergeWindows },
+    mergedTotal: count(data.merged), concurrency: { runningWorkers: count(data.workers), limit: count(data.limit) },
+    orders: data.cards.filter(([stage]) => Object.hasOwn(lanes, stage)).map(([stage, n, level], i) => ({
+      id: 'preview-' + i, stage, title: tr('taskPrefix') + lanes[stage][0], orcaItemNumber: count(n) || i + 1,
+      difficulty: Object.hasOwn(levels, level) ? level : 'medium', consecutiveRejects: 0
+    })),
+    workspaces: data.spaces.map((s, i) => ({ active: true, name: 'Worktree ' + (i + 1), status: { state: phase(s) } }))
+  }
+}
+function hydrate(target, environment) {
+  if (document.hidden || state?.demo || busy || applying || tab === 'config' || dialog.open) return
+  try {
+    const keys = recentKeys()
+    const matches = target && keys.filter(k => environment === undefined
+      ? k.endsWith(':' + target) : k === cacheKey({ botId: target, environment }))
+    const key = target ? matches.length === 1 && matches[0] : localStorage.getItem(lastBot)
+    if (!key || !keys.includes(key) || key === cacheKey(state?.config.attachedBot)) return
+    const raw = localStorage.getItem(key)
+    if (!raw || raw.length > cacheLimit || new TextEncoder().encode(raw).length > cacheLimit) return
+    const data = JSON.parse(raw)
+    if (cacheKey(data) !== key || data.demo || data.demoMode) return
+    const preview = restorePreview(data)
+    hydratedStale = true
+    lastSnapshot = selection = steering = prView = null
+    draft = githubDraft = null
+    dirty = composingAnswer = false
+    decisionNotes.clear()
+    expandedNotes.clear()
+    heatSource = 'orders'
+    archivedOrders = []
+    showHistory = false
+    openRoles.clear()
+    state = preview
+    render()
+  } catch { /* Corrupt entries cannot block the live request. */ }
+}
+
 function toast(message, error = false) {
   const t = $('#toast')
   clearTimeout(toastTimer)
@@ -231,7 +382,7 @@ function toast(message, error = false) {
     () => {
       t.hidden = true
     },
-    error ? 5400 : 2800
+    message.length > 90 ? 9000 : error ? 5400 : 2800
   )
 }
 function focusGuide() {
@@ -267,12 +418,12 @@ const switches = {
 let topbar
 function mountHeader() {
   const root = $('header')
-  root.innerHTML = `<div class="brand row">${brandLogo}<h1 class="grow">Relaypod</h1>
+  root.innerHTML = `<div class="brand row">${brandLogo}<h1>Relaypod</h1>
+    <small class="affiliation ellipsis" data-part="affiliation"></small>
     <button class="amber tint" data-action="clear" data-part="demo"></button>
-    <small class="amber" data-part="incomplete"></small>
+    <small class="amber sync-status" data-part="incomplete">${icon('alert')}<span data-part="syncLabel"></span></small>
     <button class="ghost" data-action="refresh" data-part="refresh">${icon('refresh', 17)}</button></div>
     <div data-part="board">
-      <small class="ellipsis blue" data-part="remote"></small>
       <div class="metrics">
         <button class="tint green" data-action="jump" data-value="building"><i class="lamp" data-part="lamp"></i><span data-part="running"></span> <b data-part="runningCount"></b></button>
         <button class="tint amber" data-action="jump" data-value="needs-you"><span data-part="needs"></span> <b data-part="needsCount"></b></button>
@@ -303,13 +454,23 @@ function header() {
   h.demo.hidden = !state.demo
   h.demo.title = tr('exitDemo')
   text(h.demo, state.demo ? tr('demoChip') : '')
-  h.incomplete.hidden = isolated() || !state.config.attachedBot || !state.liveBotWork?.stale
-  text(h.incomplete, tr('incomplete'))
-  h.refresh.title = tr('refreshBoard')
+  h.refresh.setAttribute('aria-busy', String(hydratedStale || !!syncTimer))
+  h.config.disabled = hydratedStale
+  h.refresh.title = tr(hydratedStale ? 'loading' : 'refreshBoard')
   h.refresh.setAttribute('aria-label', h.refresh.title)
 
   const notice = !!unattachedFocus() && focusView !== 'guide'
   const board = !isolated()
+  const bot = board && !state.demo && state.config.attachedBot
+  h.incomplete.hidden = !bot || !state.liveBotWork?.stale
+  h.incomplete.title = tr('incomplete')
+  text(h.syncLabel, h.incomplete.title)
+  const affiliation = !bot ? '' : remoteBoard()
+    ? tr('remoteBotLabel', { host: bot.environment, bot: bot.name })
+    : tr('localBotLabel', { bot: bot.name })
+  h.affiliation.hidden = !affiliation
+  h.affiliation.title = affiliation
+  text(h.affiliation, affiliation)
   // Detach isolated controls without discarding the nodes or changing their order.
   const root = $('header')
   if (board !== h.nav.isConnected) {
@@ -331,8 +492,6 @@ function header() {
     text(h.back, tr('returnGuide', { name: state.focusedBot.name }))
   }
   if (!board) return
-  h.remote.hidden = !remoteBoard()
-  text(h.remote, remoteBoard() ? `${tr('remote')} · ${state.config.attachedBot.environment} · ${attachedName()}` : '')
   const { running, needsYou, merged } = state.stats
   h.lamp.classList.toggle('active', !!running)
   for (const [label, count] of Object.entries({ running, needs: needsYou, merged })) {
@@ -342,7 +501,7 @@ function header() {
   for (const [key, values] of Object.entries(switches)) {
     for (const [value, label] of Object.entries(values)) {
       text(h[label], tr(label))
-      h[label].disabled = observing()
+      h[label].disabled = hydratedStale || observing()
       h[label].setAttribute('aria-pressed', String(state.config[key] === value))
     }
   }
@@ -408,6 +567,39 @@ function steerable(t) {
   return t.kind === 'worker' && t.state === 'working' &&
     (state.demo || (!observing() && !state.liveBotWork?.stale && /^ctx_[a-zA-Z0-9_-]+$/.test(t.dispatchId)))
 }
+const expandedNotes = new Set()
+function duration(ms) {
+  const minutes = Math.floor(ms / 60000)
+  return (minutes >= 60 ? Math.floor(minutes / 60) + 'h ' : '') + minutes % 60 + 'm'
+}
+function threadTime(t) {
+  if (t.kind !== 'worker' || t.state !== 'working') return ''
+  const now = Date.now()
+  const time = value => typeof value === 'number' ? value : Date.parse(value)
+  const started = time(t.startedAt)
+  const activity = [time(t.lastActivityAt), time(t.progressUpdatedAt)].filter(value => value > 0)
+  const idle = now - Math.max(started || 0, ...activity)
+  const elapsed = started > 0 && started <= now ? `<small>${html('elapsed', { time: duration(now - started) })}</small>` : ''
+  const warning = activity.length && idle > 600000
+    ? `<small class="amber">⚠ ${html('stalled', { time: duration(idle) })}</small>` : ''
+  return elapsed + warning
+}
+function progress(t, role, i) {
+  if (t.kind !== 'worker' || t.state !== 'working') return ''
+  const note = t.progressNote && t.dispatchId
+    ? `<button class="progress-note ghost small" data-action="progress" data-id="${escapeText(t.dispatchId)}"
+        aria-expanded="${expandedNotes.has(t.dispatchId)}"><span>${escapeText(t.progressNote)}</span></button>` : ''
+  return `<div class="row thread-time" data-thread-role="${role}" data-index="${i}">${threadTime(t)}</div>` + note
+}
+
+function updateTimers() {
+  for (const node of panel.querySelectorAll('.thread-time')) {
+    const t = state.roleThreads[node.dataset.threadRole]?.[node.dataset.index]
+    if (!t) continue
+    const text = threadTime(t)
+    if (node.innerHTML !== text) node.innerHTML = text
+  }
+}
 function threadList(role, open) {
   const threads = state.roleThreads?.[role] ?? []
   const labels = { working: tr('working'), waiting: tr('waiting'), blocked: tr('blocked'), done: tr('done') }
@@ -421,12 +613,12 @@ function threadList(role, open) {
       <span class="row"><i class="lamp ${t.state === 'working' ? 'active' : ''}"></i>
       <span class="grow ellipsis">${escapeText(t.title)}</span><small>${Object.hasOwn(labels, t.state) ? labels[t.state] : tr('working')}</small>${icon('arrow', 12)}</span>
       <span class="thread-tags">${tags}</span></button>`
-      if (!steerable(t)) return thread
+      if (!steerable(t)) return thread + progress(t, role, i)
       const expanded = !!steering && steering.id === t.dispatchId
       const title = html(state.demo ? 'steerDemo' : 'steerHint')
       return `<div class="steerable">${thread}
         <button class="steer small blue" data-action="steer" data-id="${escapeText(t.dispatchId)}"
-          title="${title}" aria-expanded="${expanded}" ${state.demo ? 'disabled' : ''}>${tr('steer')}</button></div>
+          title="${title}" aria-expanded="${expanded}" ${state.demo ? 'disabled' : ''}>${tr('steer')}</button></div>${progress(t, role, i)}
         ${expanded ? `<div class="row steer-editor"><input name="steer" maxlength="1000" autocomplete="off"
           placeholder="${title}" aria-label="${title}" value="${escapeText(steering.message)}">
           <button class="primary" data-action="sendSteer">${tr('steerSend')}</button></div>` : ''}`
@@ -446,14 +638,14 @@ function roleRow({ role, title, color, cfg, engaged, text, depth }, index, lastA
   return `<div class="branch${engaged ? ' working' : ''}" style="--role:${color}">
     <svg aria-hidden="true" viewBox="0 0 20 64" fill="none">
       <path d="M5 0V35H19${index < 4 ? 'M5 35V64' : ''}" stroke="currentColor" stroke-opacity=".48"/>
-      ${index <= lastActive ? `<path class="flow trunk" d="M5 0V${index === lastActive ? 35 : 64}"/>` : ''}
-      ${engaged ? '<path class="flow spur" d="M5 35H19"/>' : ''}
     </svg>
-    ${index < 4 ? `<svg class="extension" aria-hidden="true"><line class="${index < lastActive ? 'flow' : ''}" x1="5" x2="5" y2="100%" stroke="currentColor" stroke-opacity=".48"/></svg>` : ''}
+    ${index < 4 ? '<svg class="extension" aria-hidden="true"><line x1="5" x2="5" y2="100%" stroke="currentColor" stroke-opacity=".48"/></svg>' : ''}
+    ${index <= lastActive ? `<i aria-hidden="true" class="flow trunk${index === lastActive ? ' end' : ''}"></i>` : ''}
+    ${engaged ? '<i aria-hidden="true" class="flow spur"></i>' : ''}
     <div class="card role role-card${engaged ? ' is-working' : ''}">
       <div class="role-head">
         <button class="role-toggle" data-action="threads" data-value="${role}" aria-expanded="${open}" aria-controls="threads-${role}">
-          <span class="avatar">${robot(role)}<i class="lamp ${engaged ? 'active' : ''}"></i></span>
+          <span class="avatar">${robot(role, 36, true)}<i class="lamp ${engaged ? 'active' : ''}"></i></span>
           <span class="row"><strong>${title}</strong><span class="code grow ellipsis" title="${escapeText(subtitle)}">${escapeText(subtitle)}</span></span>
           <span class="activity ellipsis ${engaged ? 'live' : ''}">${escapeText(text)}</span>${icon('right', 12)}
         </button>
@@ -469,16 +661,53 @@ const mergeRanges = [
   ['today', 'trendToday', 'rangeToday']
 ]
 let mergeRangeIndex = 0
+let heatSource = 'orders'
+let prView
+function prRepo() {
+  const repo = state.config.githubIntake?.repo
+  return /^[a-z0-9][a-z0-9-]{0,38}(?<!-)\/(?!\.{1,2}$)[a-z0-9_.-]{1,100}$/i.test(repo) ? repo : ''
+}
+
+async function loadPrView(refresh = false) {
+  const repo = prRepo()
+  if (!repo || heatSource !== 'pr' || tab !== 'map' || isolated()) return
+  if (!refresh && prView?.repo === repo && (prView.loading || prView.expires > Date.now())) return
+  const view = prView = { repo, loading: true }
+  try {
+    const data = await rpc('github.merges', { ...context(), repo, refresh })
+    view.windows = data.prMergeWindows
+  } catch {
+    view.windows = null
+  }
+  view.loading = false
+  view.expires = Date.now() + (view.windows ? 90000 : 10000)
+  if (!document.hidden && prView === view && tab === 'map' && heatSource === 'pr' && !isolated()) render()
+}
+
 function trend() {
+  const repo = prRepo()
+  const pr = repo && heatSource === 'pr'
+  const view = prView?.repo === repo ? prView : null
+  const source = repo ? `<div class="switch heat-switch">
+    <button data-action="heatSource" data-value="orders" aria-pressed="${!pr}">${tr('heatOrders')}</button>
+    <button data-action="heatSource" data-value="pr" aria-pressed="${!!pr}">GitHub PR</button></div>` : ''
+  const windows = pr ? view?.windows : state.stats.mergeWindows
+  const grid = windows ? heatGrid(windows) : `<small role="status">${tr(!view || view.loading ? 'prLoading' : 'prUnavailable')}</small>`
+  return `<section class="card heat-card stack">
+    <div class="row between"><h3 class="ellipsis" title="${escapeText(pr ? repo : tr('heatScope'))}">${pr ? escapeText(repo) : tr('heatTasks')}</h3>${source}</div>
+    <small>${tr(pr ? 'heatPrScope' : 'heatScope')}</small>${grid}</section>`
+}
+
+function heatGrid(windows) {
   const [range, heading, short] = mergeRanges[mergeRangeIndex]
-  const { total, buckets } = state.stats.mergeWindows[range]
+  const { total, buckets } = windows[range]
   const hint = html('cycleRange', { title: tr(heading), count: total })
   const peak = Math.max(0, ...buckets.map(b => b.count))
   const week = range === '7d'
   const hourly = range === 'today'
   // The store labels calendar dates in local time. Read the ISO date as a
   // civil day in UTC to avoid shifting the weekday west of Greenwich.
-  const weekdays = week && new Intl.DateTimeFormat(locale, {
+  if (week) weekdayLabels ??= new Intl.DateTimeFormat(locale, {
     weekday: locale === 'en' ? 'short' : 'narrow', timeZone: 'UTC'
   })
   const current = hourly ? Math.floor(new Date().getHours() / 4) : 6
@@ -490,7 +719,7 @@ function trend() {
     if (hourly) tick = label.slice(0, 2) + 'h'
     if (week) {
       const day = Date.parse(label)
-      tick = i === current ? tr('heatToday') : Number.isFinite(day) ? weekdays.format(day) : label
+      tick = i === current ? tr('heatToday') : Number.isFinite(day) ? weekdayLabels.format(day) : label
     }
     return `<span class="heat-slot" title="${html('day', { date, count })}">
       <span class="heat-cell lv${level}">${tick && count ? escapeText(count) : ''}</span>
@@ -501,7 +730,7 @@ function trend() {
     ? html('heatDays', { count: buckets.filter(b => b.count > 0).length, days: buckets.length })
     : html('heatPeak', { count: peak })
   const legend = [0, 1, 2, 3].map(level => `<i class="lv${level}"></i>`).join('')
-  return `<button type="button" class="card trend" data-action="mergeRange" data-range="${range}" title="${hint}" aria-label="${hint}">
+  return `<button type="button" class="trend" data-action="mergeRange" data-range="${range}" title="${hint}" aria-label="${hint}">
     <span class="row between"><span class="row"><small>${html(heading)}</small><strong class="orange">${escapeText(total)}</strong></span><span class="pill orange">${html(short)} ↻</span></span>
     <span class="heat-grid">${cells}</span>
     <span class="row between small"><span>${summary}</span>
@@ -548,6 +777,11 @@ function runtime() {
     blocked: tr('blocked')
   }
   const workspaces = state.workspaces.filter((w) => remoteBoard() || w.active)
+  if (hydratedStale) {
+    const rows = workspaces.map(w => `<div class="space row"><strong class="grow">${escapeText(w.name)}</strong>
+      <small>${escapeText(labels[w.status.state] ?? tr('unknown'))}</small></div>`)
+    return `<div class="card runtime"><h2>${tr('spaces')}</h2>${rows.join('')}</div>`
+  }
   const released = state.orders.filter(
     (o) => (o.stage === 'merged' || o.cancelledAt) && o.worktreeStillAlive && !o.reused
   )
@@ -587,17 +821,20 @@ function runtime() {
     ${!workspaces.length && !state.agents.length && !released.length ? `<p class="empty">${tr('noSessions')}</p>` : ''}
     ${state.runtimePartial ? `<small>${tr('partial')}</small>` : ''}</div>`
 }
-function mapView() {
+function mountMap() {
   const rows = Object.keys(roles).map(roleActivity)
   const lastActive = rows.findLastIndex((row) => row.engaged)
   // A pending work order can count as running even when every thread is idle.
   const hubWorking = lastActive >= 0
+  const active = state.concurrency?.runningWorkers ?? Object.values(state.roleThreads ?? {}).flat()
+    .filter(t => t.kind === 'worker' && t.state === 'working').length
   const mismatch =
     unattachedFocus() ||
     (!state.demo && state.focusedBot && state.focusedBot.id !== state.config.attachedBot?.botId)
   const target = attachedName()
-  return `<section class="card hub row">
-    <svg class="hub-pod${hubWorking ? ' is-working' : ''}" aria-hidden="true" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+  mountRegions([`<section class="card hub row">
+    <span class="hub-pod${hubWorking ? ' is-working' : ''}" aria-hidden="true">
+    <svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
       <!-- 4 relay connectors -->
       <path d="M24 6.5V11M24 37V41.5M6.5 24H11M37 24H41.5" stroke="#111827" stroke-width="2.8" stroke-linecap="round"/>
       <circle cx="24" cy="6.5" r="2.5" fill="#34d399" stroke="#111827" stroke-width="2"/>
@@ -608,19 +845,17 @@ function mapView() {
       <rect x="11" y="11" width="26" height="26" rx="9" fill="#fb923c" stroke="#111827" stroke-width="2.6"/>
       <!-- Inner dark chamber -->
       <circle cx="24" cy="24" r="8.6" fill="#0f172a" stroke="#111827" stroke-width="2"/>
-      <!-- Rotating relay ring -->
-      <circle class="hub-core-ring" cx="24" cy="24" r="5.8" stroke="#fdba74" stroke-width="1.8" stroke-dasharray="4 3"/>
-      <!-- Glowing core -->
-      <circle class="hub-beacon" cx="24" cy="24" r="3.2" fill="#f97316" stroke="#fef08a" stroke-width="1.4"/>
     </svg>
+    <i class="hub-core-ring"></i><i class="hub-beacon"></i></span>
     <div class="grow"><h2>${tr('hub')}</h2>
     <button class="jump amber" data-action="jump" data-value="needs-you">${html('needsCount', { count: state.stats.needsYou })} ${icon('right', 12)}</button></div>
-    <button class="tint ${mismatch ? 'amber' : 'green'}" data-action="wake" title="${html('wake', { target })}" ${state.demo || observing() ? 'disabled' : ''}>${icon('wake', 13)}<span class="ellipsis">${html('wake', { target: mismatch ? target : 'Bot' })}</span></button></section>
-    ${state.concurrency ? `<small class="quota">${html('quota', state.concurrency)}</small>` : ''}
-    <div class="tree">${rows.map((row, i) => roleRow(row, i, lastActive)).join('')}</div>
-    <div class="overview stack">
+    <button class="tint ${mismatch ? 'amber' : 'green'}" data-action="wake" title="${html('wake', { target })}" ${state.demo || observing() ? 'disabled' : ''}>${icon('wake', 13)}<span class="ellipsis">${html('wake', { target: mismatch ? target : 'Bot' })}</span></button></section>`,
+    `<small class="quota"><svg class="quota-line" aria-hidden="true"><line x1="5" x2="5" y2="100%" stroke="currentColor" stroke-opacity=".48"/></svg>
+      ${html('quota', { active, limit: state.concurrency?.limit ?? state.config.maxConcurrency })}</small>`,
+    rows.map((row, i) => roleRow(row, i, lastActive)),
+    `<div class="overview stack">
     ${!state.orders.some((o) => !o.cancelledAt) && !observing() ? `<div class="double"><button class="primary" data-action="new">＋ ${tr('new')}</button><button data-action="demo">${tr('loadDemo')}</button></div>` : ''}
-    ${trend()}</div>${runtime()}`
+    ${trend()}</div>`, runtime()])
 }
 
 const decisionNotes = new Map()
@@ -628,6 +863,44 @@ const canWakeScheduler = () =>
   !state.demo && state.config.attachedBot?.mode === 'workflow' && state.webhookConfigured
 // Keep drafts out of snapshots and storage. A version or link change is not a new question.
 const nativeDrafts = new Map()
+const pendingAnswers = new Map()
+const expired = pending => Date.now() - pending.sentAt >= 90000
+const waiting = pending => pending && !expired(pending)
+const syncLabel = pending => tr(expired(pending) ? 'nativeTimeout' : 'nativeWaiting', {
+  seconds: Math.floor((Date.now() - pending.sentAt) / 1000)
+})
+function answerSummary(q, d) {
+  const text = d.answers.flatMap(({ choices, text }, i) =>
+    [...choices.map(n => q.decisions[i].replies[n - 1].label), text.trim()]
+  ).filter(Boolean).join(' · ').replace(/\s+/g, ' ')
+  return text.length > 160 ? text.slice(0, 159).replace(/[\ud800-\udbff]$/, '') + '…' : text
+}
+function fastPoll() {
+  const bot = state.config.attachedBot
+  return [...pendingAnswers.values()].some(p => p.botId === bot?.botId &&
+    p.environment === bot?.environment && Date.now() - p.sentAt < 60000)
+}
+function reconcileAnswers() {
+  if (!pendingAnswers.size || state.demo || state.liveBotWork?.stale) return
+  let synced = false
+  for (const [key, p] of pendingAnswers) {
+    if (key !== nativeKey(p)) continue
+    if (state.orders.some(o => o.stage === 'needs-you' && o.nativeQuestion && nativeKey(o.nativeQuestion) === key)) continue
+    pendingAnswers.delete(key)
+    nativeDrafts.delete(key)
+    synced = true
+  }
+  if (synced) toast(tr('nativeSynced'))
+}
+function updateAnswerTimers() {
+  if (tab !== 'loop' || !pendingAnswers.size || composingAnswer) return
+  for (const label of panel.querySelectorAll('[data-sync]')) {
+    const pending = pendingAnswers.get(label.dataset.sync)
+    if (!pending) continue
+    if (expired(pending)) return render()
+    label.textContent = syncLabel(pending)
+  }
+}
 function nativeKey(q, event = q.eventId) {
   const bot = state.config.attachedBot
   return JSON.stringify([bot?.environment, bot?.botId, q.itemNumber, event])
@@ -639,8 +912,11 @@ function nativeQuestions(q) {
 }
 function nativeDraft(q) {
   const key = nativeKey(q)
-  if (!nativeDrafts.has(key)) nativeDrafts.set(key, {
-    answers: nativeQuestions(q).map(() => ({ choices: [], text: '' }))
+  const questions = nativeQuestions(q)
+  const d = nativeDrafts.get(key)
+  if (d && d.answers.length === questions.length) return d
+  nativeDrafts.set(key, {
+    answers: questions.map(() => ({ choices: [], text: '' }))
   })
   return nativeDrafts.get(key)
 }
@@ -687,6 +963,8 @@ function nativeTicket(o) {
   const q = o.nativeQuestion
   const id = e(o.id)
   const d = nativeDraft(q)
+  const pending = !state.demo && pendingAnswers.get(nativeKey(q))
+  const locked = d.sending || waiting(pending)
   const context = nativeContext(q)
   const long = context.length > 220
   const preview = long && !d.full ? context.slice(0, 220).replace(/[\ud800-\udbff]$/, '') + '…' : context
@@ -698,25 +976,28 @@ function nativeTicket(o) {
   const questions = nativeQuestions(q).map(({ question, multi, replies }, i) => {
     const a = d.answers[i]
     const hint = tr(replies.length ? 'nativeOther' : 'nativeText')
-    return `<section class="native-question">
+    return `<section class="native-question" data-question="${i}">
       ${question ? `<strong>${e(question)} ${multi ? `<span class="pill blue">${tr('nativeMulti')}</span>` : ''}</strong>` : ''}
       ${replies.map(({ label, detail, recommended }, j) =>
-        `<button class="native-option" data-action="nativeChoice" data-id="${id}" data-key="${i}" data-value="${j+1}" aria-pressed="${a.choices.includes(j+1)}" ${d.sending ? 'disabled' : ''}>
+        `<button class="native-option" data-action="nativeChoice" data-id="${id}" data-key="${i}" data-value="${j+1}" aria-pressed="${a.choices.includes(j+1)}" ${locked ? 'disabled' : ''}>
         <b>${j+1}</b><span>${e(label)}${recommended ? ` <span class="amber" title="${tr('recommended')}">★</span>` : ''}
         ${detail ? `<small>${e(detail)}</small>` : ''}</span></button>`).join('')}
-      <textarea rows="2" name="nativeText" data-id="${id}" data-key="${i}" data-draft="${e(nativeKey(q))}" maxlength="2000" placeholder="${hint}" aria-label="${hint}" ${d.sending ? 'disabled' : ''}>${e(a.text)}</textarea>
+      <textarea rows="2" name="nativeText" data-id="${id}" data-key="${i}" data-draft="${e(nativeKey(q))}" maxlength="2000" placeholder="${hint}" aria-label="${hint}" ${locked ? 'disabled' : ''}>${e(a.text)}</textarea>
     </section>`
   }).join('')
-  return `<article class="ticket card native-card">
+  return `<article class="ticket card native-card" data-ticket="order-${id}">
     <div class="row between"><h3>${e(o.title)}</h3><code>#${e(q.itemNumber)}</code></div>
     <div class="decision-head">${robot('scheduler', 20)}<small>Orca${date ? ' · ' + e(date) : ''}</small>
       ${!state.demo && !remoteBoard() && home >= 0 ? `<button class="ghost blue" data-action="focus" data-value="scheduler" data-id="${home}">${tr('chat')} ${icon('arrow', 12)}</button>` : ''}</div>
+    ${pending ? `<div class="native-sync ${expired(pending) ? 'amber' : 'blue'}" role="status">
+      <strong ${expired(pending) ? '' : `data-sync="${e(nativeKey(q))}"`}>${e(syncLabel(pending))}</strong>
+      <span>${e(pending.summary)}</span></div>` : ''}
     ${q.links.slice(0, d.links ? undefined : 2).map(nativeLink).join('')}
     ${q.links.length > 2 ? toggle('nativeLinks', d.links, html('nativeMoreLinks', { count: q.links.length - 2 })) : ''}
     ${preview ? `<p class="decision-context">${e(preview)}</p>` : ''}
     ${long ? toggle('nativeContext', d.full, tr('nativeMore')) : ''}
     ${questions}
-    <button class="native-submit ${send ? 'primary' : ''}" data-action="${send ? 'nativeSend' : 'nativeCopy'}" data-id="${id}" ${!complete(d) || d.sending ? 'disabled' : ''}>${tr(send ? 'nativeSend' : 'nativeCopy')}</button>
+    <button class="native-submit ${send ? 'primary' : ''}" data-action="${send ? 'nativeSend' : 'nativeCopy'}" data-id="${id}" ${!complete(d) || locked ? 'disabled' : ''}>${tr(!send ? 'nativeCopy' : pending && expired(pending) ? 'nativeResend' : 'nativeSend')}</button>
     ${send ? '' : `<small>${tr(state.demo ? 'nativeDemo' : 'nativeGuide')}</small>`}
   </article>`
 }
@@ -795,9 +1076,12 @@ function ticket(o) {
   if (o.stage === 'needs-you') {
     content = decision(o)
   } else if (o.stage === 'merged') {
-    content = remoteBoard()
+    content = o.lastAction?.action === 'reconcile' ? `<span class="green">${tr('archived')}</span>`
+      : remoteBoard() || o.remoteStage === 'done'
       ? `<span class="green">${tr('orcaDone')}</span>`
       : `<span class="green">${tr('verified')}</span>`
+  } else if (o.remoteStage === 'waiting' || o.remoteStage === 'in_progress') {
+    content = `<small>${tr(o.remoteStage === 'waiting' ? 'waiting' : 'working')} · Orca Item</small>`
   } else if (o.remoteStage === 'merging' || o.remoteStage === 'verifying') {
     content =
       o.remoteStage === 'merging'
@@ -814,7 +1098,7 @@ function ticket(o) {
   } else content = `<small>${tr('planNext')}</small>`
   if (o.pendingAction)
     content += `<div class="row between"><small class="amber">${tr(o.pendingAction === 'create' ? 'createPending' : 'decisionPending')}</small><button data-action="retry" data-id="${e(o.id)}" ${observing() || state.demo ? 'disabled' : ''}>${tr('retry')}</button></div>`
-  return `<article class="ticket card"><div class="row between"><h3>${e(o.title)}</h3><code>#${e(o.orcaItemNumber ?? o.id.slice(0, 6))}</code></div>
+  return `<article class="ticket card" data-ticket="order-${e(o.id)}"><div class="row between"><h3>${e(o.title)}</h3><code>#${e(o.orcaItemNumber ?? o.id.slice(0, 6))}</code></div>
     <div class="row">${robot(role, 20)}<span>${roles[role][0]}</span>
     <span class="pill">${levels[o.suggestedDifficulty ?? o.difficulty]}</span>
     <span class="code ellipsis grow">${e(depth)}</span>
@@ -823,7 +1107,7 @@ function ticket(o) {
     ${o.stage === 'merged' && o.worktreeStillAlive && !o.reused ? `<span class="pill amber cleanup">${tr('treePending')}</span>` : ''}</article>`
 }
 function botTicket(task) {
-  return `<article class="ticket card bot-ticket"><h3>${escapeText(task.title)}</h3>
+  return `<article class="ticket card bot-ticket" data-ticket="live-${escapeText(task.dispatchId ?? task.id ?? task.number)}"><h3>${escapeText(task.title)}</h3>
     <div class="row">${robot(task.role, 20)}<span>${roles[task.role][0]}</span>
     <small class="grow ellipsis">${task.waiting ? tr('waiting') : escapeText(task.agent || '')}</small>
     <span class="pill blue">${tr('live')}</span></div></article>`
@@ -833,7 +1117,8 @@ function anomaliesCard() {
   const rows = state.anomalies.map(({ orderId, kind }) => {
     const order = state.orders.find(o => o.id === orderId)
     if (!order || !['missing_worktree', 'stale_dispatch'].includes(kind)) return ''
-    const actions = [['needs-you', 'freezeOrder'], ['planned', 'resetOrder']].map(([action, label]) =>
+    const actions = [['needs-you', 'freezeOrder'], ['planned', 'resetOrder'],
+      ['complete', 'completeOrder'], ['cancel', 'cancel']].map(([action, label]) =>
       `<button class="small" data-action="reconcile" data-key="${escapeText(kind)}"
         data-id="${escapeText(orderId)}" data-value="${action}" ${observing() ? 'disabled' : ''}>${html(label)}</button>`
     ).join('')
@@ -843,21 +1128,47 @@ function anomaliesCard() {
   return rows ? `<section class="card stack anomalies"><h3 class="amber">${html('reconcileTitle')}</h3>
     ${rows}<small>${html('resetHint')}</small></section>` : ''
 }
-function loopView() {
-  return (
-    `<div class="row between"><h2>${tr('pipeline')}</h2><button class="primary" ${observing() ? 'disabled' : ''} data-action="new">${icon('plus')}${tr('new')}</button></div>` +
-    anomaliesCard() + Object.entries(lanes)
+let archivedOrders = []
+let showHistory = false
+let historyMarkup
+function mergedContent() {
+  const orders = state.orders.filter(o => o.stage === 'merged' && !o.cancelledAt)
+  if (state.mergedTotal == null) orders.reverse()
+  // Archived pages are immutable until the worker changes archiveToken.
+  // Avoid generating hundreds of identical SVG and ticket strings on each tick.
+  const signature = JSON.stringify([locale, state.demo, state.runtimePartial, state.mergedTotal, showHistory,
+    state.config.roles, state.config.attachedBot?.transport, orders])
+  if (historyMarkup?.archive === archivedOrders && historyMarkup.signature === signature) return historyMarkup.html
+  const batch = showHistory || state.demo ? orders.concat(archivedOrders) : orders.slice(0, 20)
+  const remaining = (state.mergedTotal ?? orders.length) - batch.length
+  const more = !state.demo && remaining > 0
+    ? `<button data-action="archive">${html('loadHistory', { count: remaining })}</button>` : ''
+  // After loading the archive, let Blink activate 20 tickets together.
+  // Per-ticket containment otherwise triggers layout on every scroll frame.
+  let cards = ''
+  for (let i = 0; i < batch.length; i += 20) {
+    const page = batch.slice(i, i + 20)
+    cards += `<div class="history-page" style="--rows:${page.length}">${page.map(ticket).join('')}</div>`
+  }
+  const markup = `<div class="history">${cards || `<p class="empty">${tr('noTasks')}</p>`}${more}</div>`
+  historyMarkup = { archive: archivedOrders, signature, html: markup }
+  return markup
+}
+function mountLoop() {
+  mountRegions([
+    `<div class="row between"><h2>${tr('pipeline')}</h2><button class="primary" ${observing() ? 'disabled' : ''} data-action="new">${icon('plus')}${tr('new')}</button></div>`,
+    anomaliesCard(), ...Object.entries(lanes)
       .map(([key, [title, en, color, symbol]]) => {
         const orders = state.orders.filter((o) => !o.cancelledAt && o.stage === key)
         const live = state.native.filter((t) => t.stage === key)
-        const count = orders.length + live.length
-        if (key === 'merged') orders.reverse()
+        const count = key === 'merged' ? state.mergedTotal ?? orders.length : orders.length + live.length
+        const content = key === 'merged' ? (expanded.has(key) ? mergedContent() : '') :
+          orders.map(ticket).join('') + live.map(botTicket).join('') || `<p class="empty">${tr('noTasks')}</p>`
         return `<details class="lane ${key === 'needs-you' && count ? 'attention' : ''}" id="${key}" ${expanded.has(key) ? 'open' : ''}>
         <summary class="${color}">${icon(symbol)}${title}${locale === 'zh' ? `<small>${en}</small>` : ''}<b>${count}</b></summary>
-        ${orders.map(ticket).join('') + live.map(botTicket).join('') || `<p class="empty">${tr('noTasks')}</p>`}</details>`
+        ${content}</details>`
       })
-      .join('')
-  )
+  ])
 }
 function select(label, key, values, selected) {
   return `<label>${label}<select name="${key}">${Object.entries(values)
@@ -906,13 +1217,70 @@ function roleFields(role) {
     }
     ${!live ? `<small class="amber">${tr('unlisted')}</small>` : ''}`
 }
+let repoFilter = ''
+let repoIndex = new Map()
+function filterRepos() {
+  const picker = $('#githubRepos')
+  const query = repoFilter.trim().toLowerCase()
+  const selected = $('#githubRepo').value.trim().toLowerCase()
+  let count = 0
+  let value = ''
+  for (const group of picker.querySelectorAll('optgroup')) {
+    const before = count
+    for (const option of group.children) {
+      const name = repoIndex.get(option.value)
+      const hide = !name?.includes(query)
+      if (option.hidden !== hide) option.hidden = hide
+      if (!hide) {
+        count++
+        if (name === selected) value = option.value
+      }
+    }
+    if (group.hidden !== (count === before)) group.hidden = count === before
+  }
+  if (picker.value !== value) picker.value = value
+  $('#githubCount').textContent = count + ' / ' + repoIndex.size
+}
+
+function repoOptions(selected) {
+  const { repoCandidates, repoEntries } = state.githubStatus
+  const metadata = new Map(repoEntries?.map(entry => [entry.nameWithOwner, entry]))
+  const owners = new Map()
+  const workspace = []
+  let count = 0
+  const filter = repoFilter.trim().toLowerCase()
+  for (const repo of repoCandidates) {
+    const name = repoIndex.get(repo)
+    const hidden = !name.includes(filter)
+    if (!hidden) count++
+    const entry = metadata.get(repo)
+    const local = ['orca-repo', 'managed'].includes(entry?.source)
+    const label = [repo, entry?.isPrivate && tr('ghPrivate'), local && tr('ghWorkspace')].filter(Boolean).join(' · ')
+    const match = !hidden && name === selected?.trim().toLowerCase()
+    const markup = `<option value="${escapeText(repo)}"${match ? ' selected' : ''}${hidden ? ' hidden' : ''}>${escapeText(label)}</option>`
+    const option = { markup, hidden }
+    if (local) workspace.push(option)
+    else {
+      const owner = repo.split('/')[0]
+      if (!owners.has(owner)) owners.set(owner, [])
+      owners.get(owner).push(option)
+    }
+  }
+  const groups = [[tr('workspaceRepos'), workspace], ...owners]
+    .filter(([, options]) => options.length)
+    .map(([owner, options]) => `<optgroup label="${escapeText(owner)}"${options.every(o => o.hidden) ? ' hidden' : ''}>${options.map(o => o.markup).join('')}</optgroup>`)
+  return { count: count + ' / ' + repoCandidates.length,
+    markup: `<option value="">${tr('ghChoose')}</option>` + groups.join('') }
+}
+
 function githubControls() {
   const demoPreview = state.demo && !state.config.attachedBot
   if (!demoPreview && (state.demo || !state.config.attachedBot || observing()))
     return `<small>${tr('ghRequires')}</small>`
   const status = state.githubStatus
-  if (!status?.connected)
-    return status?.stale
+  if (!status) return `<small>${tr('loading')}</small>`
+  if (!status.connected)
+    return status.stale
       ? `<small>${tr('ghCheck')}</small>`
       : `<small>${tr('ghLink')}</small>`
   const saved = state.config.githubIntake
@@ -922,14 +1290,7 @@ function githubControls() {
   const events = selected?.events ?? ['issue_opened', 'pr_opened']
   const checked = (value) => (value ? 'checked' : '')
   const accounts = status.accounts?.join(', ')
-  const metadata = new Map(status.repoEntries?.map(entry => [entry.nameWithOwner, entry]))
-  const options = status.repoCandidates.map(repo => {
-    const entry = metadata.get(repo)
-    const label = [repo, entry?.isPrivate && tr('ghPrivate'), entry?.source === 'orca-repo' && tr('ghWorkspace')]
-      .filter(Boolean).join(' · ')
-    const match = repo.toLowerCase() === selected?.repo?.trim().toLowerCase()
-    return `<option value="${escapeText(repo)}"${match ? ' selected' : ''}>${escapeText(label)}</option>`
-  })
+  const options = repoOptions(selected?.repo)
   return `<div class="row between">
       <label class="row"><input id="githubEnabled" type="checkbox" ${checked(githubDraft?.enabled ?? enabled)}><strong>${tr('ghEnable')}</strong></label>
       <small class="pill ${enabled ? 'green' : ''}">${enabled ? tr('working') : managed ? tr('off') : tr('unset')}</small>
@@ -940,9 +1301,10 @@ function githubControls() {
       <small class="grow">${accounts ? html('ghAccounts', { accounts }) : tr('ghUnknown')}</small>
       <button type="button" class="ghost" data-action="refreshGithub" ${state.demo ? 'disabled' : ''}>${icon('refresh', 13)}${tr('ghRefresh')}</button>
     </div>
-    <select id="githubRepos" aria-label="${tr('ghChoose')}">
-      <option value="">${tr('ghChoose')}</option>${options.join('')}
-    </select>
+    <div class="row"><input class="grow" type="search" id="githubFilter" autocomplete="off"
+      placeholder="${tr('filterRepos')}" aria-label="${tr('filterRepos')}" value="${escapeText(repoFilter)}">
+      <small id="githubCount" aria-live="polite">${options.count}</small></div>
+    <select id="githubRepos" aria-label="${tr('ghChoose')}">${options.markup}</select>
     <label>${tr('ghRepo')}<input id="githubRepo" placeholder="owner/repo" autocomplete="off" value="${escapeText(selected?.repo)}"></label>
     <div class="row between" role="group" aria-label="${tr('events')}"><small>${tr('events')}</small>
       <label class="row"><input id="githubIssue" type="checkbox" ${checked(events.includes('issue_opened'))}>${tr('issue')}</label>
@@ -985,7 +1347,8 @@ function bootstrapControls(selected) {
   const disabled = unavailable ? 'disabled' : ''
   const current = data?.skillStatus === 'current'
   const hook = data?.automation
-  const ready = hook?.exists && !['disabled', 'paused', 'inactive'].includes(hook.state)
+  const outdated = hook?.policyStatus === 'outdated'
+  const ready = !outdated && hook?.exists && !['disabled', 'paused', 'inactive'].includes(hook.state)
   const action = !data?.workflowBound
     ? remote
       ? tr('applyRemote')
@@ -1004,9 +1367,15 @@ function bootstrapControls(selected) {
     <div class="readiness small">
       ${item(remote ? tr('native') : tr('store'), data?.workflowBound, data?.workflowBound ? tr('bound') : tr('unbound'))}
       ${remote ? item(tr('remotePolicy'), current, current ? tr('embedded') : tr('syncPending')) : item(tr('skill'), current, current ? tr('latest') : data?.skillStatus === 'outdated' ? tr('outdated') : data?.skillStatus === 'missing' ? tr('missing') : tr('unverified'))}
-      ${item(tr('wakeRule'), ready, ready ? tr('ready') : hook?.exists ? tr('enableOrca') : !hook || hook.state === 'unavailable' ? tr('unverified') : tr('absent'))}
+      ${item(tr('wakeRule'), ready, ready ? tr('ready') : outdated ? tr('newPolicy') : hook?.exists ? tr('enableOrca') : !hook || hook.state === 'unavailable' ? tr('unverified') : tr('absent'))}
       ${item(tr('hookCheck'), data?.webhookConfigured, data?.webhookConfigured ? tr('configured') : tr('paste'))}
     </div>
+    ${remote ? `<details class="remote-skill">
+      <summary>${html('chatIntake')}</summary>
+      <p class="small">${html('chatInstall', { path: 'skills/relaypod-remote-scheduler/SKILL.md' })}</p>
+      <p class="small">${html('chatPolicy')}</p>
+      <button type="button" data-action="copyRemoteSkill">${html('copyRemoteSkill')}</button>
+    </details>` : ''}
     <details><summary>${tr('baseline')}</summary>
       ${
         remote
@@ -1064,6 +1433,53 @@ async function inspectProject(repoPath) {
   }
 }
 
+const configSections = new Set(['bot'])
+const sectionKeys = ['bot', 'webhook', 'github', 'rules', 'roles', 'path', 'demo']
+
+function setSection(key, open) {
+  const opening = open && !configSections.has(key)
+  if (open) configSections.add(key)
+  else configSections.delete(key)
+  if (opening && key === 'github' && !observing() && (state.demo || state.config.attachedBot))
+    void refresh().catch(err => toast(err.message, true))
+  const body = $('#section-' + key)
+  if (body) body.hidden = !open
+  $('[aria-controls="section-' + key + '"]')?.setAttribute('aria-expanded', String(open))
+}
+
+function configSection(key, title, summary, body, tone = '') {
+  const open = configSections.has(key)
+  return `<section class="card config-section" id="${key}">
+    <h2><button type="button" class="section-toggle" data-action="section" data-value="${key}" aria-expanded="${open}" aria-controls="section-${key}">
+      ${icon('right', 12)}<span class="grow">${tr(title)}</span>
+      <span class="pill ellipsis ${tone}" id="summary-${key}" title="${escapeText(summary)}">${escapeText(summary)}</span>
+    </button></h2>
+    <div class="section-body stack" id="section-${key}" ${open ? '' : 'hidden'}>${body}</div>
+  </section>`
+}
+
+function rulesSummary() {
+  return tr('ruleSummary', { mode: tr(draft.mode === 'auto' ? 'auto' : 'semi'), count: draft.maxConcurrency })
+}
+function pathSummary() {
+  return draft.stateFile?.split(/[\\/]/).pop() || tr('defaultStore')
+}
+function hookInstructions(bot) {
+  return tr('hookHint', {
+    rule: RelaypodI18n.wakeName, bot: bot?.name || bot?.id || tr('noBot'),
+    host: bot?.environment || tr('localHost')
+  })
+}
+
+function botSummary(selectedId) {
+  const linked = state.config.attachedBot
+  if (!linked) return { text: tr('notLinked'), tone: '' }
+  const setup = state.bootstrap
+  if ((selectedId && selectedId !== linked.botId) || setup?.automation?.policyStatus === 'outdated' ||
+    setup?.skillStatus === 'outdated') return { text: tr('pendingSync'), tone: 'amber' }
+  return { text: tr('linked') + ' · ' + linked.name, tone: 'green' }
+}
+
 function botCard() {
   const linked = state.config.attachedBot
   const bots = (state.bots ?? []).filter((bot) => !isolated() || bot.id === state.focusedBot.id)
@@ -1084,10 +1500,9 @@ function botCard() {
   const modes = { observe: tr('observe'), workflow: tr('workflow') }
   const directory = state.botsStale ? tr('botsStale') : html('botCount', { count: bots.length })
   const status = linked ? `${tr('linked')} · ${escapeText(linked.name)} · ${modes[linked.mode]}` : directory
-  return `<section class="card stack" id="bot">
-    <div class="row between"><h2>${tr('connect')}</h2>
+  const body = `<div class="row between">
+      <small>${differentBot && linked ? tr('current') + escapeText(linked.name) : `<span class="${linked ? 'green' : ''}">${status}</span> · ${state.webhookConfigured ? tr('hookSaved') : tr('noHook')}`}</small>
       <button class="ghost" data-action="bots" ${state.demo ? 'disabled' : ''}>${icon('refresh', 13)}${tr('refresh')}</button></div>
-    <small>${differentBot && linked ? tr('current') + escapeText(linked.name) : `<span class="${linked ? 'green' : ''}">${status}</span> · ${state.webhookConfigured ? tr('hookSaved') : tr('noHook')}`}</small>
     ${select('Orca Bot', 'botId', selected ? choices : { '': state.demo ? tr('demoBot') : tr('noBots') }, selected?.id)}
     <small id="purpose">${escapeText(selected?.purpose)}</small>
     <div id="bootstrap" class="stack" aria-live="polite">${bootstrapControls(selected)}</div>
@@ -1097,23 +1512,30 @@ function botCard() {
         <button data-action="attach" ${unavailable ? 'disabled' : ''}>${tr('attach')}</button>
       </div>
     </details>
-    <div class="stack" id="webhook">
-      ${!state.demo && (differentBot || !state.webhookConfigured) ? `<small>${tr('hookHint')}</small>` : ''}
-      <label>${tr('url')}<input type="password" autocomplete="off" id="url" placeholder="${tr('copyUrl')}" ${disableHook ? 'disabled' : ''}></label>
-      <div class="double"><button data-action="saveHook" ${disableHook ? 'disabled' : ''}>${tr('encrypt')}</button>
-      <button data-action="testHook" ${disableHook || !state.webhookConfigured ? 'disabled' : ''}>${remoteBoard() ? tr('testWake') : tr('test')}</button></div>
-      <small>${tr('postHint')}</small></div>
-    <div class="stack" id="github">${differentBot ? `<small>${tr('switchFirst')}</small>` : githubControls()}</div>
     ${
       state.guide && !differentBot
         ? `<details><summary>${tr('steps')}</summary><p class="instructions small">${escapeText(state.guide.steps)}</p></details>
       <div class="double"><button data-action="copy" data-value="steps">${tr('copySteps')}</button><button data-action="copy" data-value="cli">${tr('copyCli')}</button></div>`
         : ''
-    }
-  </section>`
+    }`
+  const webhook = `<small>${escapeText(hookInstructions(available ?? linked))}</small>
+      <button class="ghost blue small" data-action="copyRule">${tr('copyRule')}</button>
+      <label>${tr('url')}<input type="password" autocomplete="off" id="url" placeholder="${tr('copyUrl')}" ${disableHook ? 'disabled' : ''}></label>
+      <div class="double"><button data-action="saveHook" ${disableHook ? 'disabled' : ''}>${tr('encrypt')}</button>
+      <button data-action="testHook" ${disableHook || !state.webhookConfigured ? 'disabled' : ''}>${remoteBoard() ? tr('testWake') : tr('test')}</button></div>
+      <small>${tr('postHint')}</small>`
+  const github = differentBot ? `<small>${tr('switchFirst')}</small>` : githubControls()
+  const intake = state.config.githubIntake
+  const enabled = !differentBot && (state.githubStatus?.managedAutomation?.enabled ?? intake?.enabled)
+  const summary = botSummary(selectedId)
+  return configSection('bot', 'connect', summary.text, body, summary.tone) +
+    configSection('webhook', 'webhookTitle', tr(state.webhookConfigured && !differentBot ? 'configured' : 'unset'),
+      webhook, state.webhookConfigured && !differentBot ? 'green' : 'amber') +
+    configSection('github', 'githubTitle', enabled ? tr('enabled') + ' · ' + (intake?.repo ?? '') : tr('unset'),
+      github, enabled ? 'green' : '')
 }
 
-async function copyGuide(text) {
+async function copyGuide(text, success = 'copied') {
   try {
     await navigator.clipboard.writeText(text)
   } catch {
@@ -1122,38 +1544,134 @@ async function copyGuide(text) {
     panel.append(field)
     field.select()
     try {
-      if (!document.execCommand('copy')) throw new Error(tr('copyError'))
+      if (!document.execCommand?.('copy')) throw new Error(tr('copyError'))
     } finally {
       field.remove()
     }
   }
-  toast(tr('copied'))
+  toast(tr(success))
 }
 
 function configView() {
-  return `${botCard()}<form id="settings" class="stack"><fieldset class="stack" ${observing() ? 'disabled' : ''}>
-    <section class="card stack"><h2>${tr('rules')}</h2>
+  const disabled = observing() ? 'disabled' : ''
+  const rules = `<fieldset class="stack" ${disabled}>
       ${select(tr('dispatchMode'), 'mode', { 'semi-auto': tr('step'), auto: tr('continuous') }, draft.mode)}
       ${select(tr('merge'), 'mergePolicy', { 'manual-pr': tr('manualPolicy'), 'auto-merge-after-review': tr('autoPolicy') }, draft.mergePolicy)}
       <label>${tr('limit')}<input name="maxReviewRounds" type="number" required min="1" max="10" value="${draft.maxReviewRounds}"></label>
       <small>${tr('riskHint')}</small>
       <label class="policy-limit">${html('maxConcurrency')}<input name="maxConcurrency" type="number" required min="1" max="6" value="${escapeText(draft.maxConcurrency)}"></label>
       <label class="policy-limit">${html('maxAutoRetries')}<input name="maxAutoRetries" type="number" required min="0" max="3" value="${escapeText(draft.maxAutoRetries)}"></label>
-      <small>${html('costHint')}</small></section>
-    <div class="row between"><h2>${tr('roles')}</h2><button type="button" data-action="models" class="ghost">${icon('refresh')}${tr('models')}</button></div>
+      <small>${html('costHint')}</small></fieldset>`
+  const models = `<fieldset class="stack" ${disabled}>
+    <button type="button" data-action="models" class="ghost">${icon('refresh')}${tr('models')}</button>
     <small id="catalog-status" class="amber" ${stale ? '' : 'hidden'}>${tr('stale')}</small>
-    ${Object.keys(roles)
-      .map((role) => `<section class="card stack" data-role="${role}">${roleFields(role)}</section>`)
-      .join('')}
-    </fieldset><section class="card stack"><label>${tr('path')}<input name="stateFile" value="${escapeText(draft.stateFile)}" ${state.demo ? 'disabled' : ''}></label>
-    <small>${tr('pathHint')}</small></section>
+    ${Object.keys(roles).map(role =>
+      `<section class="card stack" tabindex="-1" data-role="${role}">${roleFields(role)}</section>`).join('')}
+  </fieldset>`
+  const path = `<label>${tr('path')}<input name="stateFile" value="${escapeText(draft.stateFile)}" ${state.demo ? 'disabled' : ''}></label>
+    <small>${tr('pathHint')}</small>`
+  const demo = `<small>${tr('isolated')}</small>
+    <button data-action="${state.demo ? 'clear' : 'demo'}">${state.demo ? tr('clearDemo') : tr('loadDemo')}</button>`
+  return `<div class="section-tools row">
+    <button class="ghost small" data-action="sections" data-value="open">${tr('expandAll')}</button>
+    <button class="ghost small" data-action="sections" data-value="close">${tr('collapseAll')}</button>
+  </div>${botCard()}<form id="settings" class="stack">
+    ${configSection('rules', 'rules', rulesSummary(), rules)}
+    ${configSection('roles', 'roles', tr('roleCount', { count: Object.keys(roles).length }), models)}
+    ${configSection('path', 'path', pathSummary(), path)}
     <button class="primary save" type="submit">${observing() ? tr('switchStore') : tr('save')}</button></form>
-    <section class="card stack"><h2>${tr('demoTitle')}</h2><small>${tr('isolated')}</small>
-      <button data-action="${state.demo ? 'clear' : 'demo'}">${state.demo ? tr('clearDemo') : tr('loadDemo')}</button></section>`
+    ${configSection('demo', 'demoTitle', tr(state.demo ? 'demoActive' : 'realMode'), demo)}`
+}
+
+let mounted
+const previewAction = (action, value) => action === 'refresh' || action === 'threads' ||
+  action === 'mergeRange' || action === 'jump' || (action === 'tab' && ['map', 'loop'].includes(value))
+
+// Renderers supply escaped markup. Only parse changed regions, and match children
+// by semantic identity before touching the live DOM. In particular an inserted
+// warning, progress note or ticket must not steal an existing editor or avatar.
+function nodeKey(node) {
+  if (node.nodeType !== 1) return node.nodeName
+  const { ticket, draft, question, action } = node.dataset
+  const key = ticket ?? draft ?? question ?? action ?? node.classList[0] ?? ''
+  return node.nodeName + ':' + key
+}
+function patchNode(node, next) {
+  if (node.isEqualNode(next)) return
+  if (node.nodeType !== 1) {
+    node.textContent = next.textContent
+    return
+  }
+  for (const name of node.getAttributeNames())
+    if (!next.hasAttribute(name)) node.removeAttribute(name)
+  for (const { name, value } of next.attributes)
+    if (node.getAttribute(name) !== value) node.setAttribute(name, value)
+  // Input events already maintain the draft. Reassigning a textarea's text
+  // nodes can commit the IME buffer or move its selection.
+  if (node.matches('textarea,input')) {
+    if (node.value !== next.value && !(composingAnswer && node === document.activeElement)) node.value = next.value
+    return
+  }
+  const available = new Map()
+  for (const child of node.childNodes) {
+    const key = nodeKey(child)
+    if (!available.has(key)) available.set(key, [])
+    available.get(key).push(child)
+  }
+  const children = Array.from(next.childNodes, child => {
+    const previous = available.get(nodeKey(child))?.shift()
+    if (!previous) return child
+    patchNode(previous, child)
+    return previous
+  })
+  for (const unused of available.values()) for (const child of unused) child.remove()
+  let cursor = node.firstChild
+  for (const child of children) {
+    if (child !== cursor) {
+      if (child.isConnected && node.moveBefore) node.moveBefore(child, cursor)
+      else node.insertBefore(child, cursor)
+    }
+    cursor = child.nextSibling
+  }
+}
+
+function patchRegion(parent, index, previous, markup) {
+  if (previous === markup) return
+  const current = parent.children[index]
+  if (!markup) return current.remove()
+  const template = document.createElement('template')
+  template.innerHTML = markup
+  const next = template.content.firstElementChild
+  if (previous) patchNode(current, next)
+  else parent.insertBefore(next, current)
+}
+
+function mountRegions(regions) {
+  const identity = JSON.stringify([tab, state.demo, state.config.attachedBot?.botId,
+    state.config.attachedBot?.environment])
+  if (mounted?.identity !== identity) {
+    panel.innerHTML = regions.map(region => Array.isArray(region)
+      ? `<div class="tree">${region.join('')}</div>` : region).join('')
+    if (panel.children) mounted = { identity, regions }
+    return
+  }
+  let index = 0
+  for (const [i, region] of regions.entries()) {
+    const previous = mounted.regions[i]
+    // Five fixed role slots. A progress change parses only its own branch.
+    if (Array.isArray(region)) {
+      const tree = panel.children[index]
+      region.forEach((markup, role) => patchRegion(tree, role, previous[role], markup))
+    } else patchRegion(panel, index, previous, region)
+    if (region) index++
+  }
+  mounted.regions = regions
 }
 
 function render() {
   header()
+  if (isolated() || tab === 'config') mounted = undefined
+  if (isolated() || tab !== 'loop' || !expanded.has('merged')) historyMarkup = undefined
   if (isolated()) {
     panel.className = focusView === 'setup' ? 'config' : 'guide'
     panel.innerHTML = focusView === 'setup' ? botCard() : focusGuide()
@@ -1165,38 +1683,34 @@ function render() {
     draft = { ...structuredClone(state.config), stateFile: state.stateFile }
     draftGuard = { ...context(), ...remoteSelector() }
   }
-  const active = document.activeElement
-  const editing = active?.name === 'note' && tab === 'loop' && decisionNotes.has(active.dataset.id)
-  panel.innerHTML = tab === 'map' ? mapView() : tab === 'loop' ? loopView() : configView()
-  if (active?.dataset?.action === 'mergeRange') $('.trend')?.focus({ preventScroll: true })
-  if (active?.name === 'nativeText') {
-    const input = [...panel.querySelectorAll('[name=nativeText]')].find(el =>
-      el.dataset.draft === active.dataset.draft && el.dataset.key === active.dataset.key)
-    input?.focus({ preventScroll: true })
-    input?.setSelectionRange(active.selectionStart, active.selectionEnd)
-    if (input) input.scrollTop = active.scrollTop
-  }
-  if (active?.name === 'steer' && steering) {
-    const input = $('[name=steer]')
-    input?.focus({ preventScroll: true })
-    input?.setSelectionRange(active.selectionStart, active.selectionEnd)
-  }
-  if (editing) {
-    const input = [...panel.querySelectorAll('[name=note]')].find((el) => el.dataset.id === active.dataset.id)
-    input?.focus({ preventScroll: true })
-    input?.setSelectionRange(active.selectionStart, active.selectionEnd)
+  if (tab === 'map') mountMap()
+  else if (tab === 'loop') mountLoop()
+  else panel.innerHTML = configView()
+  if (hydratedStale) {
+    for (const button of panel.querySelectorAll('button,input,textarea,select')) {
+      if (!button.disabled && !previewAction(button.dataset.action, button.dataset.value)) {
+        button.disabled = true
+        button.dataset.previewLock = ''
+      }
+    }
   }
 }
 function navigate(view, anchor) {
   tab = view
-  render()
+  if (view === 'map') void loadPrView()
+  if (anchor?.startsWith('[data-role=')) configSections.add('roles')
+  if (anchor === '#bot' || anchor === '#webhook') configSections.add(anchor.slice(1))
+  // Scroll the old view before replacing it. Scrolling immediately after
+  // inserting the new cards forces synchronous style and layout.
   window.scrollTo(0, 0)
+  render()
   // The Bot card is first. Scrolling it again would hide it under the sticky header.
   if (anchor && anchor !== '#bot') {
     const target = $(anchor)
     if (!target) return
     if (target.tagName === 'DETAILS') target.open = true
     target.scrollIntoView({ block: 'center' })
+    if (anchor.startsWith('[data-role=')) target.focus({ preventScroll: true })
   }
 }
 
@@ -1216,7 +1730,7 @@ async function fetchModels(force = false) {
     stale = true
   }
   modelRequest = null
-  if (tab !== 'config' || isolated()) return
+  if (document.hidden || tab !== 'config' || isolated()) return
   const status = $('#catalog-status')
   if (status) status.hidden = !stale
   if (stale || force) toast(tr(stale ? 'catalogError' : 'catalogDone'))
@@ -1238,7 +1752,7 @@ async function refreshRepos() {
   if (state.demo || button?.disabled) return
   if (button) button.disabled = true
   try {
-    await refresh(false, true)
+    await refresh(false, { refreshGithub: true })
   } catch (error) {
     toast(error.message, true)
   } finally {
@@ -1249,30 +1763,38 @@ async function refreshRepos() {
 function openConfig(anchor) {
   const entering = tab !== 'config'
   navigate('config', anchor)
-  if (entering && state.config.attachedBot && !observing()) void refreshRepos()
   if (!catalog.length || stale) void fetchModels()
+  if (entering && (!state.bots || unattachedFocus())) return refresh().catch(err => toast(err.message, true))
 }
 
 // Bot Items can change without a workspace event. Poll data only while visible,
 // and leave the DOM (focus, expanded lanes and animation progress) intact on a cache hit.
 function scheduleBotRefresh() {
   clearTimeout(botTimer)
-  if ((!state?.config.attachedBot && !state?.focusedBot) || state.demo) return
+  if (document.hidden || (!state?.config.attachedBot && !state?.focusedBot) || state.demo) return
   botTimer = setTimeout(async () => {
-    if (document.hidden || busy || tab === 'config') return scheduleBotRefresh()
+    if (document.hidden) return
+    if (busy || applying) return scheduleBotRefresh()
     try {
-      await refresh()
+      await refresh(false, { refreshItems: fastPoll() })
     } catch {
       scheduleBotRefresh()
     }
-  }, 5000)
+  }, fastPoll() ? 2000 : 5000)
 }
 
+let pendingRefreshWhenVisible = false
+let pendingModels = false
+let lastSuccess = 0
 let lastSnapshot
 let composingAnswer = false
 panel.addEventListener('compositionstart', e => { composingAnswer = e.target.name === 'nativeText' })
 panel.addEventListener('compositionend', () => { composingAnswer = false })
-async function refresh(force = false, refreshGithub = false) {
+async function refresh(force = false, { refreshGithub, refreshItems, refreshRuntime } = {}) {
+  if (document.hidden) {
+    pendingRefreshWhenVisible = true
+    return
+  }
   const token = ++refreshId
   const next = readLocale()
   if (next !== locale) {
@@ -1283,13 +1805,46 @@ async function refresh(force = false, refreshGithub = false) {
     else panel.innerHTML = `<p class="empty">${tr('loading')}</p>`
   }
   const requestedBot = selection
+  const includeGithub = tab === 'config' && (refreshGithub || configSections.has('github'))
   const result = await rpc('snapshot', {
-    ...(refreshGithub && { refreshGithub }),
+    view: tab,
+    ...(includeGithub && { includeGithub: true }),
+    ...(includeGithub && refreshGithub && { refreshGithub }),
+    ...(refreshRuntime && { refreshRuntime, refreshBootstrap: true }),
+    ...(!force && !refreshGithub && state?.etag && { ifNoneMatch: state.etag }),
+    ...(refreshItems && { refreshItems }),
     ...(requestedBot && { botId: requestedBot })
   })
   if (token !== refreshId) return
-  if (composingAnswer && document.activeElement?.name === 'nativeText' && !force) {
+  if (document.hidden) {
+    pendingRefreshWhenVisible = true
+    return
+  }
+  const wasPreview = hydratedStale
+  if (hydratedStale && (result.unchanged || !Number.isSafeInteger(result.revision) ||
+      !Number.isSafeInteger(result.focusRevision) || result.revision < 0 || result.focusRevision < 0)) {
     scheduleBotRefresh()
+    return
+  }
+  if (hydratedStale) {
+    for (const control of panel.querySelectorAll('[data-preview-lock]')) {
+      control.disabled = false
+      delete control.dataset.previewLock
+    }
+    hydratedStale = false
+  }
+  clearTimeout(syncTimer)
+  syncTimer = result.revalidating ? setTimeout(() => {
+    syncTimer = undefined
+    if (!hydratedStale) topbar?.refresh.setAttribute('aria-busy', 'false')
+  }, 1000) : undefined
+  topbar?.refresh.setAttribute('aria-busy', String(!!syncTimer))
+  lastSuccess = Date.now()
+  if (result.unchanged) {
+    scheduleBotRefresh()
+    if (tab === 'map') updateTimers()
+    updateAnswerTimers()
+    void loadPrView()
     return
   }
   if (result.demoMode) result.demo = true
@@ -1311,14 +1866,40 @@ async function refresh(force = false, refreshGithub = false) {
     return refresh(true)
   }
   if (!switched && requestedBot !== selection) result.bootstrap = state.bootstrap
-  const signature = result.liveBotWork ? JSON.stringify(result) : null
+  if (switched || state?.archiveToken !== result.archiveToken) {
+    archivedOrders = []
+    showHistory = false
+  }
+  const github = result.githubStatus
+  if (github) {
+    github.repoCandidates ??= github.repoEntries?.map(entry => entry.nameWithOwner) ?? []
+    repoIndex = new Map(github.repoCandidates.map(repo => [repo, repo.toLowerCase()]))
+  }
+  const signature = result.etag ?? (result.liveBotWork ? JSON.stringify(result) : null)
   const languageChanged = state && state.locale !== locale
-  const reposChanged = refreshGithub && JSON.stringify(state?.githubStatus) !== JSON.stringify(result.githubStatus)
+  const reposChanged = JSON.stringify(state?.githubStatus) !== JSON.stringify(result.githubStatus)
+  const setupChanged = state && (!!state.bots !== !!result.bots ||
+    state.bootstrap?.botId !== result.bootstrap?.botId ||
+    state.webhookConfigured !== result.webhookConfigured ||
+    JSON.stringify(state.bootstrap?.automation) !== JSON.stringify(result.bootstrap?.automation) ||
+    state.bootstrap?.skillStatus !== result.bootstrap?.skillStatus ||
+    state.githubStatus?.managedAutomation?.enabled !== result.githubStatus?.managedAutomation?.enabled)
   const unchanged = signature && signature === lastSnapshot && !languageChanged
   lastSnapshot = signature
   state = boardState({ ...result, locale })
+  if (!unchanged) savePreview(state)
+  reconcileAnswers()
   scheduleBotRefresh()
-  if (unchanged && !force && !result.create) return
+  if (switched || !prRepo()) {
+    prView = null
+    heatSource = 'orders'
+  }
+  void loadPrView(force && refreshRuntime)
+  if (unchanged && !force && !result.create) {
+    if (tab === 'map') updateTimers()
+    updateAnswerTimers()
+    return
+  }
   if (nativeDrafts.size) {
     const events = new Map(state.orders.filter(o => o.nativeQuestion).map(({ nativeQuestion: q }) =>
       [nativeKey(q, null), q.eventId]))
@@ -1330,12 +1911,18 @@ async function refresh(force = false, refreshGithub = false) {
   }
   for (const [id, draft] of decisionNotes) {
     const order = state.orders.find((o) => o.id === id)
-    if (switched || !order?.needsYouCard || order.candidateSha !== draft.sha || observing())
+    if (switched || !order?.needsYouCard || order.candidateSha !== draft.sha || observing()) {
       decisionNotes.delete(id)
+      const input = [...panel.querySelectorAll('[name=note]')].find(el => el.dataset.id === id)
+      if (input) input.value = ''
+    }
   }
   if (steering && (switched || !Object.values(state.roleThreads ?? {}).flat()
     .some(t => t.dispatchId === steering.id && steerable(t)))) steering = null
   if (switched) {
+    if (!wasPreview) mounted = undefined
+    expandedNotes.clear()
+    composingAnswer = false
     catalog = []
     stale = false
     modelRequest = null
@@ -1349,6 +1936,7 @@ async function refresh(force = false, refreshGithub = false) {
     statusRequest++
     openRoles.clear()
     githubDraft = null
+    repoFilter = ''
     draft = null
     dirty = false
     dialog.close()
@@ -1360,9 +1948,11 @@ async function refresh(force = false, refreshGithub = false) {
     if (!dirty && draftGuard?.revision !== state.revision && !$('#url')?.value) {
       draft = null
       render()
+    } else if (setupChanged) {
+      renderLocalized()
     } else if (reposChanged && $('#github') && (!selection || selection === state.config.attachedBot?.botId)) {
       const active = document.activeElement
-      $('#github').innerHTML = githubControls()
+      $('#section-github').innerHTML = githubControls()
       if (active?.id?.startsWith('github')) {
         const input = $('#' + active.id)
         input?.focus({ preventScroll: true })
@@ -1377,6 +1967,7 @@ const eventId = () => Array.from(crypto.getRandomValues(new Uint32Array(4))).joi
 // A locale change must not discard drafts or move a pending write to a newer revision.
 function renderLocalized() {
   const bot = $('[name=botId]')?.value
+  const editingUrl = document.activeElement?.id === 'url'
   const url = $('#url')?.value
   const mode = $('[name=botMode]')?.value
   const preset = $('#bootstrap [data-action=preset][aria-pressed=true]')?.dataset.value
@@ -1384,6 +1975,7 @@ function renderLocalized() {
   render()
   if (bot === $('[name=botId]')?.value) {
     if (url && $('#url')) $('#url').value = url
+    if (editingUrl) $('#url')?.focus({ preventScroll: true })
     if (mode && $('[name=botMode]')) $('[name=botMode]').value = mode
     if (preset && $('#presetHint')) selectPreset(preset)
   }
@@ -1398,14 +1990,13 @@ function selectPreset(value) {
     option.setAttribute('aria-pressed', String(option.dataset.value === value))
   $('#presetHint').textContent = presetHint(value === 'auto')
 }
-let dialogGuard
+let dialogGuard, dialogRepos
 function orderDialog(guard = { ...context(), eventId: eventId() }) {
   dialogGuard = guard
   const fields = dialog.open ? new FormData(dialog.querySelector('form')) : null
-  const repos =
-    remoteBoard() && state.bootstrap?.botId === state.config.attachedBot.botId
-      ? (state.bootstrap.repoCandidates ?? [])
-      : []
+  if (!dialog.open) dialogRepos = remoteBoard() && state.bootstrap?.botId === state.config.attachedBot.botId
+    ? (state.bootstrap.repoCandidates ?? []) : []
+  const repos = dialogRepos
   dialog.innerHTML = `<form class="stack"><div class="row between">
     <h2 id="dialog-title">${tr('new')}${state.demo ? tr('demoSuffix') : ''}</h2>
     <button type="button" class="ghost" data-action="close" aria-label="${tr('close')}">${icon('close')}</button></div>
@@ -1443,7 +2034,20 @@ function orderDialog(guard = { ...context(), eventId: eventId() }) {
       busy = false
     }
   }
-  if (!dialog.open) dialog.showModal()
+  if (!dialog.open) {
+    dialog.showModal()
+    if (remoteBoard() && !state.demo && !repos.length) {
+      const botId = state.config.attachedBot.botId
+      void rpc('bot.repos', { ...context(), ...remoteSelector() }).then(({ repos }) => {
+        if (!repos?.length || !dialog.open || guard !== dialogGuard || document.hidden ||
+            state.demo || state.config.attachedBot?.botId !== botId) return
+        dialogRepos = repos
+        const options = Object.fromEntries([['', tr('botDecides')], ...repos.map(r => [r.id, r.name])])
+        dialog.querySelector('[name=difficulty]').closest('label')
+          .insertAdjacentHTML('beforebegin', select(tr('remoteRepo'), 'repoId', options, ''))
+      }).catch(error => { if (dialog.open && guard === dialogGuard) toast(error.message, true) })
+    }
+  }
 }
 
 panel.addEventListener(
@@ -1453,6 +2057,10 @@ panel.addEventListener(
     if (lane.matches('details') && lane.isConnected) {
       if (lane.open) expanded.add(lane.id)
       else expanded.delete(lane.id)
+      if (lane.id === 'merged') {
+        const history = lane.querySelector('.history')
+        if (lane.open !== !!history) render()
+      }
     }
   },
   true
@@ -1461,9 +2069,13 @@ panel.addEventListener(
 async function chooseBot(id, jump = false) {
   const token = ++statusRequest
   selection = id
+  repoFilter = ''
   state.bootstrap = null
   if (jump) navigate('config', '#bot')
   else render()
+  if (tab === 'config' && configSections.has('github') && id === state.config.attachedBot?.botId &&
+      state.config.attachedBot?.mode === 'workflow')
+    void refresh().catch(err => toast(err.message, true))
   try {
     const status = await rpc('bot.bootstrap.status', { botId: id })
     if (token !== statusRequest || selection !== id) return
@@ -1474,6 +2086,12 @@ async function chooseBot(id, jump = false) {
   }
   const controls = $('#bootstrap')
   if (controls) controls.innerHTML = bootstrapControls({ id })
+  const badge = $('#summary-bot')
+  if (badge) {
+    const summary = botSummary(id)
+    badge.textContent = badge.title = summary.text
+    badge.className = 'pill ellipsis ' + summary.tone
+  }
 }
 
 panel.addEventListener('input', (e) => {
@@ -1486,7 +2104,7 @@ panel.addEventListener('input', (e) => {
     const q = currentQuestion(field.dataset.id)
     if (!q) return
     const d = nativeDraft(q)
-    if (d.sending) return
+    if (d.sending || waiting(pendingAnswers.get(nativeKey(q)))) return
     d.answers[field.dataset.key].text = field.value
     const button = field.closest?.('.native-card')?.querySelector('.native-submit')
     if (button) button.disabled = !complete(d)
@@ -1498,11 +2116,17 @@ panel.addEventListener('input', (e) => {
       decisionNotes.set(order.id, { note: field.value, sha: order.candidateSha })
     return
   }
+  if (field.id === 'githubFilter') {
+    repoFilter = field.value
+    filterRepos()
+    return
+  }
   if (field.id?.startsWith('github')) {
     if (field.id === 'githubRepos') $('#githubRepo').value = field.value
     if (field.id === 'githubRepo') {
       const value = field.value.trim().toLowerCase()
-      $('#githubRepos').value = state.githubStatus.repoCandidates.find(repo => repo.toLowerCase() === value) ?? ''
+      $('#githubRepos').value = state.githubStatus.repoCandidates.find(repo =>
+        repoIndex.get(repo) === value && value.includes(repoFilter.trim().toLowerCase())) ?? ''
     }
     if (state.demo) return
     githubDraft = { ...readGithubControls(), guard: githubDraft?.guard ?? context() }
@@ -1515,6 +2139,9 @@ panel.addEventListener('input', (e) => {
   const section = field.closest('[data-role]')
   if (!section) {
     draft[field.name] = field.type === 'number' ? field.valueAsNumber : field.value
+    const path = field.name === 'stateFile'
+    const summary = $(path ? '#summary-path' : '#summary-rules')
+    if (summary) summary.textContent = summary.title = path ? pathSummary() : rulesSummary()
     return
   }
   const role = section.dataset.role
@@ -1554,6 +2181,10 @@ async function run(fn) {
     busy = false
   }
 }
+panel.addEventListener('invalid', e => {
+  const section = e.target.closest('.config-section')
+  if (section) setSection(section.id, true)
+}, true)
 panel.addEventListener('submit', (e) => {
   e.preventDefault()
   run(async () => {
@@ -1604,9 +2235,38 @@ document.addEventListener('click', (e) => {
   const button = e.target.closest('button[data-action]')
   if (!button) return
   const { action, value, key, id } = button.dataset
+  if (hydratedStale && !previewAction(action, value)) return
   if (action === 'steer' || action === 'sendSteer') e.stopPropagation()
   // Navigation and local controls must remain usable during writes.
   switch (action) {
+    case 'archive':
+      if (state.demo) return
+      return run(async () => {
+        const { archiveToken, stateFile } = state
+        const page = archiveToken ? await rpc('orders.archive', { ...context(), archiveToken }) : { orders: [] }
+        if (state.demo || stateFile !== state.stateFile || archiveToken !== state.archiveToken) return
+        archivedOrders = page.orders
+        showHistory = true
+        if (tab === 'loop' && !document.hidden && expanded.has('merged')) render()
+      })
+    case 'progress':
+      if (expandedNotes.has(id)) expandedNotes.delete(id)
+      else expandedNotes.add(id)
+      button.setAttribute?.('aria-expanded', String(expandedNotes.has(id)))
+      return
+    case 'heatSource':
+      heatSource = value
+      void loadPrView()
+      render()
+      return
+    case 'section':
+      setSection(value, !configSections.has(value))
+      return
+    case 'sections':
+      for (const section of sectionKeys) setSection(section, value === 'open')
+      return
+    case 'copyRule':
+      return void copyGuide(RelaypodI18n.wakeName).catch(err => toast(err.message, true))
     case 'nativeContext':
     case 'nativeLinks':
     case 'nativeChoice': {
@@ -1618,7 +2278,7 @@ document.addEventListener('click', (e) => {
       else {
         const n = Number(value)
         const a = d.answers[key]
-        if (d.sending || !a || !q.decisions[key]?.replies[n - 1]) return
+        if (d.sending || waiting(pendingAnswers.get(nativeKey(q))) || !a || !q.decisions[key]?.replies[n - 1]) return
         a.choices = a.choices.includes(n) ? a.choices.filter(x => x !== n)
           : q.decisions[key].multi ? [...a.choices, n].sort((x, y) => x - y) : [n]
       }
@@ -1630,10 +2290,11 @@ document.addEventListener('click', (e) => {
       const q = currentQuestion(id)
       if (!q) return
       const d = nativeDraft(q)
-      if (!complete(d) || d.sending) return
+      if (!complete(d) || d.sending || waiting(pendingAnswers.get(nativeKey(q)))) return
       if (action === 'nativeCopy') return void copyAnswer(q, d).catch(err => toast(err.message, true))
       if (!canWakeScheduler() || !q.eventId) return
       const draftKey = nativeKey(q)
+      const { botId, environment } = state.config.attachedBot
       return run(async () => {
         d.sending = true
         render()
@@ -1644,7 +2305,16 @@ document.addEventListener('click', (e) => {
             questionEventId: q.eventId, answers: structuredClone(d.answers)
           })
           if (!result?.sent) throw new Error(tr('failed'))
-          nativeDrafts.delete(draftKey)
+          const pending = { botId, environment, sentAt: Date.now(), summary: answerSummary(q, d),
+            itemNumber: q.itemNumber, eventId: q.eventId }
+          pendingAnswers.set(draftKey, pending)
+          scheduleBotRefresh()
+          // A failed snapshot must never leave the form locked indefinitely.
+          setTimeout(() => {
+            if (pendingAnswers.get(draftKey) !== pending) return
+            if (document.hidden) pendingRefreshWhenVisible = true
+            else updateAnswerTimers()
+          }, 90000)
           toast(tr('nativeSent'))
         } finally {
           d.sending = false
@@ -1727,7 +2397,7 @@ document.addEventListener('click', (e) => {
         if (state.demo || observing() || remoteBoard()) return
         await rpc('order.reconcile', { id, kind: key, action: value, expectedRevision: state.revision,
           sourceFile: state.stateFile })
-        expanded.add(value)
+        if (value !== 'cancel') expanded.add(value === 'complete' ? 'merged' : value)
         await refresh(true)
         toast(tr('recorded'))
         break
@@ -1738,7 +2408,8 @@ document.addEventListener('click', (e) => {
         const selector = remoteSelector()
         let thread
         if (action === 'workspace') {
-          const order = remote && id ? state.orders.find(o => o.id === id) : null
+          const order = remote && id
+            ? state.orders.find(o => o.id === id) ?? archivedOrders.find(o => o.id === id) : null
           if (remote && id && (!order || order.reused)) throw new Error(tr('changed'))
           if (!order?.dispatchId) {
             const opened = await rpc('order.openWorkspace', { ...selector, workspaceId: value })
@@ -1781,7 +2452,7 @@ document.addEventListener('click', (e) => {
         dirty = false
         githubDraft = null
         draft = null
-        await refresh(true, true)
+        await refresh(true, { refreshRuntime: true })
         break
       case 'switch':
         if (dirty) throw new Error(tr('dirty'))
@@ -1847,7 +2518,7 @@ document.addEventListener('click', (e) => {
       }
       case 'retry': {
         const result = await rpc('order.retry', { ...context(), id })
-        await refresh(true, true)
+        await refresh(true, { refreshRuntime: true })
         toast(result.message, !result.sent)
         break
       }
@@ -1859,8 +2530,7 @@ document.addEventListener('click', (e) => {
         toast(tr('tracked'))
         break
       case 'bots': {
-        await rpc('bots', { refresh: true })
-        await refresh(true, true)
+        await refresh(true, { refreshRuntime: true })
         break
       }
       case 'bootstrap': {
@@ -1892,7 +2562,7 @@ document.addEventListener('click', (e) => {
           })
         } finally {
           try {
-            await refresh(true, true)
+            await refresh(true, { refreshRuntime: true })
           } finally {
             applying = false
             if (button.isConnected) render()
@@ -1900,11 +2570,13 @@ document.addEventListener('click', (e) => {
         }
         if (isolated() || state.config.attachedBot?.botId !== botId) break
         if (result.nextStep === 'paste_webhook_url') {
-          if (tab !== 'config') openConfig()
+          if (tab !== 'config') await openConfig()
+          if (tab !== 'config' || state.config.attachedBot?.botId !== botId || document.hidden) break
+          setSection('webhook', true)
           $('#webhook').scrollIntoView({ block: 'center' })
           $('#url').focus({ preventScroll: true })
-          toast(tr('syncHook'))
-        } else toast(tr('syncedPipeline'))
+        }
+        toast(tr('syncedPipeline') + ' ' + hookInstructions(state.config.attachedBot))
         break
       }
       case 'attach':
@@ -1919,6 +2591,11 @@ document.addEventListener('click', (e) => {
         await refresh(true)
         toast(tr('storeSwitched'))
         break
+      case 'copyRemoteSkill': {
+        const { content } = await rpc('remoteSkill.read', { demoMode: !!state.demo })
+        await copyGuide(content, 'remoteSkillCopied')
+        break
+      }
       case 'copy':
         await copyGuide(state.guide[value])
         break
@@ -1976,36 +2653,85 @@ function checkLanguage() {
   if (!document.hidden && !busy && readLocale() !== locale)
     return refresh().catch(err => toast(err.message, true))
 }
-document.addEventListener('visibilitychange', checkLanguage)
+function visibilityChanged() {
+  document.body?.classList.toggle('is-hidden', document.hidden)
+  if (document.hidden) {
+    if (refreshTimer) pendingRefreshWhenVisible = true
+    clearTimeout(refreshTimer)
+    refreshTimer = undefined
+    clearTimeout(botTimer)
+    return
+  }
+  if (pendingModels) {
+    pendingModels = false
+    modelRequest = null
+    void fetchModels()
+  }
+  if (pendingRefreshWhenVisible || Date.now() - lastSuccess > 4000 || readLocale() !== locale) {
+    pendingRefreshWhenVisible = false
+    return refresh().catch(err => {
+      pendingRefreshWhenVisible = true
+      scheduleBotRefresh()
+      toast(err.message, true)
+    })
+  }
+  scheduleBotRefresh()
+}
+document.body?.classList.toggle('is-hidden', document.hidden)
+document.addEventListener('visibilitychange', visibilityChanged)
 window.addEventListener?.('focus', checkLanguage)
 window.addEventListener?.('languagechange', checkLanguage)
-window.setInterval?.(checkLanguage, 400)
 host()?.on?.('theme', theme => {
   syncTheme(theme)
   checkLanguage()
 })
 function scheduleRefresh(data) {
+  if (data?.models) pendingModels = true
+  if (document.hidden) {
+    pendingRefreshWhenVisible = true
+    return
+  }
+  if (data?.workspace && data.botId) hydrate(data.botId, data.environment)
+  if (data?.workspace && hydratedStale) refreshId++
   clearTimeout(refreshTimer)
   refreshTimer = setTimeout(async () => {
+    refreshTimer = undefined
+    if (document.hidden) {
+      pendingRefreshWhenVisible = true
+      return
+    }
     // The bootstrap RPC publishes intermediate updates during the ledger switch.
     // Its final forced snapshot must win so the URL field targets the new Bot.
     if (applying) return
     try {
-      if (data?.models) {
+      if (pendingModels && !hydratedStale) {
+        pendingModels = false
         // The Worker has already refreshed its cache.
         modelRequest = null
         void fetchModels()
       }
       await refresh()
     } catch (err) {
+      if (hydratedStale) scheduleBotRefresh()
       toast(err.message, true)
     }
-  }, 120)
+  }, data?.progress || data?.revalidated || data?.items ? 0 : data?.workspace ? 16 : 120)
 }
 host()?.plugin?.on?.('factory.updated', scheduleRefresh)
+host()?.on?.('workspace.changed', ({ context } = {}) => {
+  const id = context?.workspaceId?.replace(/^bot:/, '')
+  if (!context?.branch && id) hydrate(id)
+  scheduleRefresh({ workspace: true })
+})
 host()?.on?.('workspace.created', scheduleRefresh)
 host()?.on?.('workspace.removed', scheduleRefresh)
+hydrate()
 refresh().catch((err) => {
+  if (state) {
+    scheduleBotRefresh()
+    if (hydratedStale) toast(err.message, true)
+    return
+  }
   panel.innerHTML =
     `<p class="empty">${tr('readError')}</p><button data-action="refresh">${tr('retry')}</button>`
   if (host()?.plugin) toast(err.message, true)

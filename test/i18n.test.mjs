@@ -123,3 +123,16 @@ test('recovery cards preserve the failure and localize each permitted action in 
       assert.ok(frame.dictionaries[lang][key])
   }
 })
+
+test('configuration, recovery, activity and delivery controls are translated in every locale', () => {
+  for (const lang of ['zh', 'en', 'ja']) {
+    const labels = frame.dictionaries[lang]
+    for (const key of ['expandAll', 'collapseAll', 'newPolicy', 'roleCount', 'ruleSummary',
+      'filterRepos', 'workspaceRepos', 'copyRule', 'completeOrder', 'archived', 'elapsed', 'stalled',
+      'heatTasks', 'heatPrScope', 'prUnavailable']) assert.ok(labels[key], lang + '.' + key)
+    const guide = botGuide({ botId: 'example', name: 'Studio', mode: 'workflow' },
+      'example.json', undefined, null, lang)
+    assert.match(guide.steps, /Automations.*Relaypod 调度唤醒.*Bot · Studio.*Copy URL/)
+    assert.equal(frame.wakeName, 'Relaypod 调度唤醒')
+  }
+})

@@ -22,7 +22,9 @@ export const demoSpaces: HostResult<'workspace.list'>['workspaces'] = [
 
 export function demoConfig() {
   const config = defaultConfig()
-  config.maxConcurrency = 4
+  config.maxConcurrency = 5
+  config.githubIntake = { repo: 'demo/board', enabled: false, events: ['issue_opened', 'pr_opened'],
+    automationId: null, fromAuthor: null }
   config.mergePolicy = 'auto-merge-after-review'
   config.roles.developer = roleConfig({
     agent: 'antigravity',

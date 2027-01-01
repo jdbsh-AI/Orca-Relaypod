@@ -1,6 +1,6 @@
 export const roles = ['scheduler', 'planner', 'developer', 'reviewer', 'acceptance'] as const
 export const levels = ['easy', 'medium', 'hard'] as const
-export const stages = ['planned', 'building', 'proving', 'needs-you', 'merged'] as const
+export const stages = ['planned', 'building', 'proving', 'needs-you', 'merged', 'canceled'] as const
 export type Role = (typeof roles)[number]
 export type Difficulty = (typeof levels)[number]
 export type Stage = (typeof stages)[number]
@@ -212,6 +212,7 @@ export type FactoryState = {
 }
 
 export type BootstrapAutomation = {
+  policyStatus: 'missing' | 'outdated' | 'current'
   exists: boolean
   automationId: string | null
   hookId: string | null

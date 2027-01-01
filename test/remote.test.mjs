@@ -39,7 +39,7 @@ const decision = {
   }
 }
 const field = (args, flag) => args[args.indexOf(flag) + 1]
-const snapshotArgs = { refreshGithub: true }
+const snapshotArgs = { refreshGithub: true, refreshItems: true }
 
 test('native stages, strict markers, native decisions and terminal states project without trusting arbitrary fields', () => {
   assert.deepEqual(parseRemoteMarker(marker), {
@@ -191,7 +191,10 @@ async function fixture(t, { earlyContext, readContext = () => null } = {}) {
       }
     },
     secrets: { get: async (k) => secrets.get(k), set: async (k, v) => secrets.set(k, v) },
-    panels: { handle: (name, handler) => (requests[name] = handler), post() {} },
+    panels: {
+      handle: (name, handler) => (requests[name] = handler),
+      post(name, data) { mock.post?.(name, data) }
+    },
     host: {
       call: async (name) => {
         if (name === 'workspace.list') return { workspaces: mock.workspaces }
@@ -226,6 +229,7 @@ async function fixture(t, { earlyContext, readContext = () => null } = {}) {
       return { result: [{ agent: 'codex', models: [{ id: 'remote-x', efforts: ['high', 'medium'] }] }] }
     if (cmd === 'worktree')
       return { result: { worktrees: [{ id: 'id42', name: 'feature/42', status: 'working', branch: 'b' }] } }
+    if (cmd === 'bot' && op === 'work' && mock.work) return mock.work()
     if (cmd === 'bot' && op === 'work')
       return {
         result: {
@@ -253,7 +257,8 @@ async function fixture(t, { earlyContext, readContext = () => null } = {}) {
       }
     if (cmd === 'orchestration' && op === 'send')
       return { ok: true, result: { message: { id: 'msg_remote', body: 'omit' } } }
-    if (cmd === 'orchestration' && op === 'worker-show') return { ok: true, result: mock.detail }
+    if (cmd === 'orchestration' && op === 'worker-show')
+      return { ok: true, result: mock.activity?.(field(args, '--dispatch')) ?? mock.detail }
     if (cmd === 'terminal' && op === 'switch') return mock.switch(field(args, '--terminal'))
     if (cmd === 'webhooks') return { ok: true, result: { hooks: mock.hooks, ...mock.hookStatus } }
     if (op === 'list') return { ok: true, result: { automations: mock.rules, ...mock.ruleStatus } }
@@ -269,7 +274,7 @@ async function fixture(t, { earlyContext, readContext = () => null } = {}) {
         id: wake ? 'auto-wake' : 'auto-github',
         name,
         bot: { botId, runsIn: 'chat', resultsTo: 'chat' },
-        on: wake ? [{ source: 'webhook', event: 'call', where: [{ path: 'body.source', op: '=', values: ['relaypod'] }] }]
+        on: wake ? [{ source: 'webhook', event: 'call', pick: field(args, '--on').split('pick=')[1].split(','), where: [{ path: 'body.source', op: '=', values: ['relaypod'] }] }]
           : [{ source: 'github', names: { ref: 'org/example' } }],
         enabled: true,
         prompt: field(args, '--prompt')
@@ -290,6 +295,7 @@ async function fixture(t, { earlyContext, readContext = () => null } = {}) {
     const rule = mock.rules.find((r) => r.id === args[4])
     if (mock.failEdit === rule.id) throw Error('private stderr')
     if (mock.ignoreEdit === rule.id) return { ok: true, result: { automation: { id: rule.id } } }
+    if (args.includes('--on')) rule.on = field(args, '--on')
     rule.prompt = field(args, '--prompt')
     return { ok: true, result: { automation: rule } }
   }
@@ -297,6 +303,7 @@ async function fixture(t, { earlyContext, readContext = () => null } = {}) {
     host,
     {
       queryCli,
+      listMergedPrTimes: async () => { throw Error('unexpected gh') },
       listGhRepos: async owner => mock.gh?.(owner) ?? [],
       loadBots: async () => mock.directory,
       loadModels: async () => [],
@@ -429,13 +436,12 @@ for (const preset of ['semi-auto', 'auto'])
       assert.equal(config.mergePolicy, preset === 'auto' ? 'auto-merge-after-review' : 'manual-pr')
       assert.equal(config.maxReviewRounds, 3)
       const create = calls.find((r) => r[1] === 'create')
-      assert.match(
-        field(create, '--on'),
-        /where="body.source = relaypod".*body.title.*body.action.*body.itemNumber.*body.highRisk.*body.note/
-      )
+      assert.equal(field(create, '--on'),
+        'webhook.call where="body.source = relaypod" pick=body.source,body.intent,body.orderId,' +
+        'body.title,body.difficulty,body.action,body.itemNumber,body.highRisk,body.questionEventId,body.note')
       assert.deepEqual(
         calls.map((r) => r[1]),
-        ['list', 'list', 'trigger-options', 'create', 'list', 'list']
+        ['models', 'list', 'list', 'trigger-options', 'create', 'list', 'list']
       )
       const update = await rpc('bot.bootstrap', input)
       assert.equal(update.automationAction, 'updated')
@@ -695,7 +701,9 @@ test('remote thread resolves only on demand and retries unique, paired handles u
   const thread = view.roleThreads.reviewer[0]
   assert.equal(thread.dispatchId, 'ctx_r')
   assert.equal(thread.terminalId, null)
-  assert.equal(calls.some(a => a[1] === 'worker-show'), false)
+  assert.deepEqual(calls.filter(a => a[1] === 'worker-show'), [
+    ['orchestration', 'worker-show', '--environment', environment, '--dispatch', 'ctx_r', '--json']
+  ])
   calls.length = 0
   assert.deepEqual(await rpc('worker.focus', { ...focusInput, workspaceId: thread.workspaceId }),
     { switched: 'thread' })
@@ -1070,4 +1078,191 @@ test('answer verifies live Item and builds bounded, clean answers from authorita
   await rpc('snapshot')
   assert.equal(calls.length, before)
   assert.equal(deliveries.length, 1)
+})
+
+test('remote handle cache evicts oldest entries at 64', async () => {
+  const calls = []
+  const host = remoteHosts(async args => {
+    calls.push(args)
+    return { result: { worker: { dispatchId: field(args, '--dispatch') } } }
+  })(botId, environment, parseBots([bot], true))
+  for (let n = 0; n <= 64; n++) await host.worker('ctx_' + n)
+  await host.worker('ctx_64')
+  assert.equal(calls.length, 65)
+  await host.worker('ctx_0')
+  assert.equal(calls.length, 66)
+})
+
+test('paired activity arrives on the next frame and missing wake fields are upgraded in place', async t => {
+  const { rpc, mock, calls } = await fixture(t)
+  mock.worker.startedAt = Date.now() - 3600000
+  mock.detail.worker.progressNote = 'Checking'
+  mock.detail.worker.progressUpdatedAt = Date.now()
+  const setup = { botId, preset: 'auto' }
+  await rpc('bot.bootstrap', setup)
+  const first = await rpc('snapshot')
+  assert.equal(first.bootstrap.automation.policyStatus, 'current')
+  assert.equal(first.roleThreads.reviewer[0].startedAt, mock.worker.startedAt)
+  assert.match(mock.rules[0].prompt, /wake:v3[^]*intent=answer.*最高优先级.*item show.*下一条命令.*item set <itemNumber> --status in-progress/)
+  mock.rules[0].on[0].pick.pop()
+  const next = await rpc('snapshot', { refreshBootstrap: true })
+  assert.equal(next.roleThreads.reviewer[0].progressNote, 'Checking')
+  assert.equal(next.bootstrap.automation.policyStatus, 'outdated')
+  assert.equal(calls.filter(a => a[1] === 'worker-show').length, 1)
+  assert.equal((await rpc('bot.bootstrap', setup)).automationAction, 'updated')
+  mock.rules[0].prompt = mock.rules[0].prompt.replace('wake:v3', 'wake:v2')
+  assert.equal((await rpc('snapshot', { refreshBootstrap: true })).bootstrap.automation.policyStatus, 'outdated')
+  assert.equal((await rpc('bot.bootstrap', setup)).automationAction, 'updated')
+  assert.equal((await rpc('snapshot')).bootstrap.automation.policyStatus, 'current')
+  assert.equal(mock.rules.length, 1)
+  assert.equal(mock.hooks.length, 1)
+})
+
+test('refreshItems bypasses paired Item cache', async t => {
+  const { rpc, mock } = await fixture(t)
+  mock.items = [nativeItem]
+  await rpc('bot.bootstrap', { botId, preset: 'auto' })
+  assert.ok((await rpc('snapshot')).orders[0].nativeQuestion)
+  mock.items = []
+  assert.ok(!(await rpc('snapshot', { refreshItems: true })).orders.some(o => o.nativeQuestion))
+})
+
+test('scoped reads skip setup, share host lists and never cascade a GitHub refresh', async t => {
+  const { rpc, calls, mock } = await fixture(t)
+  await rpc('bot.bootstrap', { botId, preset: 'auto' })
+  calls.length = 0
+  const count = (cmd, op) => calls.filter(a => a[0] === cmd && a[1] === op).length
+  for (const view of ['map', 'loop']) {
+    const board = await rpc('snapshot', { view })
+    assert.equal(board.bootstrap.workflowBound, true)
+    assert.ok(!board.githubStatus && !board.bootstrap.repoCandidates)
+  }
+  assert.equal(count('webhooks', 'list') + count('repo', 'list') + count('automations', 'list'), 0)
+  const config = await rpc('snapshot', { view: 'config', includeGithub: true })
+  assert.deepEqual(config.githubStatus.repoEntries.map(r => r.nameWithOwner), ['org/example'])
+  assert.equal(config.githubStatus.repoCandidates, undefined)
+  assert.equal(count('repo', 'list'), 1)
+  assert.equal(count('automations', 'list'), 1)
+  assert.equal(count('webhooks', 'list'), 1)
+  calls.length = 0
+  const legacy = await rpc('snapshot', { refreshGithub: true })
+  assert.deepEqual(legacy.githubStatus.repoCandidates, ['org/example'])
+  assert.equal(count('automations', 'list'), 1)
+  assert.ok(calls.every(a => ['repo', 'automations'].includes(a[0])))
+  mock.offline = 'bot item'
+  const offline = await rpc('snapshot', { view: 'map', refreshItems: true })
+  assert.equal(offline.liveBotWork.stale, true)
+  mock.offline = ''
+  const recovered = await rpc('snapshot', { view: 'map', refreshItems: true, ifNoneMatch: offline.etag })
+  assert.equal(recovered.liveBotWork.stale, false)
+})
+
+test('history keeps exact counts, pins released trees and guards paged archive by snapshot', async t => {
+  const { rpc, mock } = await fixture(t)
+  await rpc('bot.bootstrap', { botId, preset: 'auto' })
+  mock.items = Array.from({ length: 200 }, (_, i) => ({
+    number: 1000 + i, title: 'Done ' + i, status: 'done', updatedAt: Date.now() - (200 - i) * 1000
+  }))
+  mock.items.push({ ...decision, description: '' })
+  const view = await rpc('snapshot', { view: 'map' })
+  assert.equal(view.stats.merged, 201)
+  assert.equal(view.stats.mergeWindows.all.total, 201)
+  assert.equal(view.mergedTotal, 201)
+  assert.equal(view.mergedTruncated, true)
+  assert.equal(view.orders.length, 22)
+  assert.ok(view.orders.some(o => o.orcaItemNumber === 90 && o.worktreeStillAlive))
+  assert.deepEqual(view.orders.filter(o => o.stage === 'merged').slice(0, 20).map(o => o.orcaItemNumber),
+    Array.from({ length: 20 }, (_, i) => 1199 - i))
+  const request = { demo: false, sourceFile: view.stateFile, revision: view.revision, archiveToken: view.archiveToken }
+  const all = await rpc('orders.archive', request)
+  assert.equal(all.total, 180)
+  assert.equal(new Set([...view.orders, ...all.orders].map(o => o.id)).size, 202)
+  assert.deepEqual((await rpc('orders.archive', { ...request, offset: 7, limit: 6 })).orders, all.orders.slice(7, 13))
+  assert.deepEqual(await rpc('snapshot', { view: 'map', ifNoneMatch: view.etag }),
+    { unchanged: true, etag: view.etag })
+  mock.items[0].title = 'Updated'
+  const changed = await rpc('snapshot', { view: 'loop', refreshItems: true, ifNoneMatch: view.etag })
+  assert.notEqual(changed.archiveToken, view.archiveToken)
+  await assert.rejects(rpc('orders.archive', request))
+  await assert.rejects(rpc('orders.archive', { ...request, archiveToken: changed.archiveToken, demoMode: true }))
+  await rpc('demo.load')
+  await assert.rejects(rpc('orders.archive', request))
+})
+
+test('four completed progress probes trigger one debounced panel notification', async t => {
+  const { rpc, mock } = await fixture(t)
+  await rpc('bot.bootstrap', { botId, preset: 'auto' })
+  const probes = []
+  mock.activity = dispatchId => {
+    probes.push(dispatchId)
+    return { worker: { dispatchId, progressNote: 'Checking' } }
+  }
+  mock.otherWorkers = [1, 2, 3].map(n => ({
+    id: 's' + n, title: 'Worker ' + n, dispatchId: 'ctx_' + n, state: 'working'
+  }))
+  const posts = []
+  mock.post = (name, data) => { if (data.progress) posts.push(name) }
+  await rpc('snapshot', { view: 'map' })
+  assert.equal(probes.length, 4)
+  assert.equal(posts.length, 0)
+  await new Promise(resolve => setTimeout(resolve, 160))
+  assert.deepEqual(posts, ['factory.updated'])
+  assert.equal((await rpc('snapshot', { view: 'map' })).roleThreads.reviewer[0].progressNote, 'Checking')
+})
+
+test('remote steering never joins an outstanding worker inventory poll', async t => {
+  const { rpc, mock, calls } = await fixture(t)
+  await rpc('bot.bootstrap', { botId, preset: 'auto' })
+  const pending = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  mock.work = () => {
+    started.resolve()
+    return pending.promise
+  }
+  const poll = rpc('snapshot', { view: 'map' })
+  await started.promise
+  mock.work = () => ({ result: { items: [] } })
+  try {
+    await assert.rejects(rpc('worker.steer', { dispatchId: 'ctx_r', message: 'Review', environment }))
+    assert.equal(calls.filter(args => args[1] === 'work').length, 2)
+    assert.ok(!calls.some(args => args[1] === 'send'))
+  } finally {
+    pending.resolve({ result: { items: [{ id: 's', dispatchId: 'ctx_r', title: 'Review', state: 'working' }] } })
+    await poll
+  }
+})
+
+test('expired remote views return unchanged while changes, failures and recovery publish once each', async t => {
+  const { rpc, mock, calls } = await fixture(t)
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  await rpc('bot.bootstrap', { botId, preset: 'auto' })
+  const view = () => rpc('snapshot', { view: 'loop' })
+  const first = await view()
+  let pushes = 0
+  mock.post = (_, data) => { if (data.revalidated) pushes++ }
+  const poll = async previous => {
+    now += 5000
+    const start = calls.length
+    const reply = await rpc('snapshot', { view: 'map', ifNoneMatch: previous.etag })
+    assert.deepEqual(reply, { unchanged: true, etag: previous.etag, revalidating: true })
+    await new Promise(resolve => setTimeout(resolve, 45))
+    assert.equal(calls.slice(start).filter(args => args[1] === 'work').length, 1)
+    return view()
+  }
+  mock.items = [{ ...decision, title: 'After' }]
+  const changed = await poll(first)
+  assert.equal(changed.orders[0].title, 'After')
+  assert.equal(pushes, 1)
+  mock.offline = 'bot item'
+  const stale = await poll(changed)
+  assert.ok(stale.liveBotWork.stale)
+  assert.equal(stale.orders[0].title, 'After')
+  assert.equal(pushes, 2)
+  mock.offline = ''
+  const fresh = await poll(stale)
+  assert.equal(fresh.liveBotWork.stale, false)
+  assert.equal(pushes, 3)
+  await poll(fresh)
+  assert.equal(pushes, 3)
 })

@@ -73,7 +73,20 @@ header {
 }
 header:empty { display: none }
 header [hidden] { display: none }
-.brand { gap: 8px }
+.brand { gap: 8px; white-space: nowrap }
+.brand h1 { margin-right: auto }
+.brand > :not(.affiliation) { flex: none }
+.brand .affiliation {
+  min-width: 0; padding: 3px 7px; border-radius: 12px; font-weight: 500; line-height: 1.3;
+  color: var(--blue); background: color-mix(in srgb, var(--blue) 8%, var(--base));
+}
+.sync-status svg { display: none }
+@media (max-width: 355px) {
+  .brand { gap: 5px }
+  .brand .affiliation { padding-inline: 5px; font-size: 10px }
+  .sync-status svg { display: block }
+  .sync-status span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
+}
 .metrics, .modes, nav { display: grid; gap: 5px; margin-top: 8px }
 .metrics { grid-template-columns: 1fr 1.2fr 1fr }
 .metrics button { padding: 3px; border-radius: 16px; font-size: 11px; gap: 4px; min-height: 26px }
@@ -117,9 +130,18 @@ main.map {
   width: 40px; height: 40px; padding: 3px; border-radius: 12px;
   background: #f9731629; border: 1px solid #f9731657;
 }
-.hub-core-ring, .hub-beacon { transform-box: fill-box; transform-origin: center }
+.hub-pod, .role-card, .branch, .avatar { contain: layout style }
+.hub-pod { display: grid; flex: none; place-items: center }
+.hub-pod > * { grid-area: 1 / 1 }
+.hub-pod > svg { width: 100% }
+.hub-core-ring, .hub-beacon { border-radius: 50%; width: 9px; height: 9px; border: 1px dashed #fdba74 }
+.hub-beacon { width: 5px; height: 5px; background: #f97316; border: 1px solid #fef08a }
+.hub-pod.is-working > i { will-change: transform }
 .hub-pod.is-working .hub-core-ring { animation: hubSpin 9s linear infinite }
 .hub-pod.is-working .hub-beacon { animation: hubBeacon 1.6s ease-in-out infinite }
+@media (prefers-reduced-motion: no-preference) {
+  [data-action=refresh][aria-busy=true] svg { animation: hubSpin 2.4s linear infinite; opacity: .7 }
+}
 @keyframes hubSpin { to { transform: rotate(360deg) } }
 @keyframes hubBeacon { 50% { transform: scale(1.16) } }
 .hub button { font-size: 11px }
@@ -128,7 +150,7 @@ main.map {
 .tree { padding: 3px 0 0; margin-left: 3px }
 .branch { display: grid; grid-template-columns: 18px 1fr; position: relative; padding-top: 8px }
 .branch > svg { position: absolute; top: -3px; height: 64px; width: 20px; color: var(--muted) }
-.branch > .extension { top: 61px; height: calc(100% - 60px) }
+.branch > .extension { top: 61px; height: calc(100% - 64px) }
 .branch::before {
   content: ''; width: 5px; height: 5px; border-radius: 100%; position: absolute; background-color: var(--role);
   top: 30px; left: 2.5px; box-shadow: 0 0 7px var(--role);
@@ -172,11 +194,21 @@ main.map {
 .lamp { display: inline-block; background: var(--muted); width: 6px; height: 6px; border-radius: 50%; flex: none }
 .avatar .lamp { position: absolute; bottom: -1px; right: -1px; width: 10px; height: 10px; border: 2px solid var(--card) }
 .lamp.active { background: var(--green) }
-.flow {
-  stroke: var(--green); stroke-width: 1.4; stroke-linecap: round; stroke-dasharray: 4 12;
-  opacity: .62; animation: downstream 1.15s linear infinite;
+.flow { position: absolute; pointer-events: none; overflow: hidden; opacity: .8 }
+.flow.trunk { left: 4px; top: -3px; height: 100%; width: 2px; color: var(--green) }
+.flow.trunk.end { height: 35px }
+.flow.spur { left: 5px; top: 31px; height: 2px; width: 14px; color: var(--role) }
+.flow::after {
+  content: ''; position: absolute; inset: -16px 0 0;
+  background: repeating-linear-gradient(transparent 0 11px, currentColor 15px, transparent 16px);
+  will-change: transform; animation: downstream 1.15s linear infinite;
 }
-.flow.spur { stroke: color-mix(in srgb, var(--role) 72%, var(--ink)); animation-delay: -.22s }
+.flow.spur::after {
+  inset: 0 0 0 -16px;
+  background: linear-gradient(90deg, transparent 9px, currentColor 15px, transparent 16px);
+  animation: outward 1.15s linear -.22s infinite;
+}
+@keyframes outward { to { transform: translateX(16px) } }
 .branch.working::after, .avatar .lamp.active::after {
   content: ''; position: absolute; pointer-events: none; border-radius: 50%;
   border: 1px solid var(--role); width: 7px; height: 7px; box-sizing: border-box;
@@ -185,28 +217,30 @@ main.map {
 .avatar .lamp.active::after {
   border-color: var(--green); inset: -1px; width: 8px; height: 8px; animation-delay: -.6s;
 }
-@keyframes downstream { to { stroke-dashoffset: -16 } }
+@keyframes downstream { to { transform: translateY(16px) } }
 @keyframes ripple {
   0% { transform: scale(.9); opacity: .56 }
   70%, 100% { transform: scale(2.2); opacity: 0 }
 }
-/* Static SVG is frame one. Only working Map cards start component clocks. */
-[data-robot] [class] { transform-box: fill-box; transform-origin: center }
-.role-card.is-working [data-robot] [class] {
-  animation: var(--motion, none) infinite;
+/* Only SVG roots move. Interior flashes change opacity only. */
+.robot-layers { display: grid; width: 36px; height: 36px; --motion: gentleBob 1.6s ease-in-out }
+.robot-layers > svg { grid-area: 1 / 1; overflow: visible }
+.role-card.is-working .robot-layers, .role-card.is-working .robot-layers > svg[class] {
+  will-change: transform; animation: var(--motion) infinite;
 }
-[data-robot] .bob { --motion: gentleBob 1.6s steps(2, end) }
-[data-robot] .blink { --motion: pulseStep 1.2s steps(1, end) }
-[data-robot] .wave { --motion: waveFade 1.4s steps(3, end) }
-[data-robot] .echo { --motion: waveFade 1.4s steps(3, end) -.35s }
-[data-robot] .signal { --motion: waveFade .7s steps(3, end) }
-[data-robot] .pencil { --motion: writePlan 1.2s steps(3, end) }
-[data-robot] .wrench { --motion: tighten 1.2s steps(3, end); transform-origin: bottom center }
-[data-robot] .lens { --motion: examine 1.6s steps(4, end) }
-[data-robot] .gaze { --motion: examine 1.6s steps(4, end); --travel: 1px }
-[data-robot] .glint { --motion: shine 1.6s steps(4, end) }
-[data-robot] .stamp { --motion: checkPop 1.4s steps(2, end) }
-[data-robot] .spark { --motion: twinkle 1.4s steps(2, end) }
+.role-card.is-working .robot-layers :is(.blink, .wave, .echo, .signal, .glint) {
+  animation: var(--motion) infinite;
+}
+.robot-layers .blink { --motion: pulseStep 1.2s steps(1, end) }
+.robot-layers .wave, .robot-layers .glint { --motion: waveFade 1.4s ease-in-out }
+.robot-layers .echo { --motion: waveFade 1.4s ease-in-out -.35s }
+.robot-layers .signal { --motion: waveFade .7s ease-in-out }
+.robot-layers .pencil { --motion: writePlan 1.2s ease-in-out; transform-origin: 77% 48% }
+.robot-layers .wrench { --motion: tighten 1.2s ease-in-out; transform-origin: 50% 33% }
+.robot-layers .lens { --motion: examine 1.6s ease-in-out }
+.robot-layers .gaze { --motion: examine 1.6s ease-in-out; --travel: 1px }
+.robot-layers .stamp { --motion: checkPop 1.4s ease-in-out; transform-origin: 50% 60% }
+.robot-layers .spark { --motion: twinkle 1.4s ease-in-out; transform-origin: 77% 21% }
 @keyframes gentleBob { 50% { transform: translateY(-1.5px) } }
 @keyframes pulseStep { 50% { opacity: .25 } }
 @keyframes waveFade { 0%, 100% { opacity: .2 } 50% { opacity: 1 } }
@@ -222,10 +256,6 @@ main.map {
   0%, 100% { transform: translateX(calc(-1 * var(--travel, 2.5px))) }
   50% { transform: translateX(var(--travel, 2.5px)) }
 }
-@keyframes shine {
-  0%, 100% { transform: translateX(-2px); opacity: .2 }
-  50% { transform: translateX(4px); opacity: 1 }
-}
 @keyframes checkPop {
   30% { transform: scale(.8) }
   50% { transform: scale(1.12) }
@@ -234,9 +264,12 @@ main.map {
   30% { transform: scale(.65); opacity: .35 }
   50% { transform: scale(1.15) rotate(30deg); opacity: 1 }
 }
+body.is-hidden *, body.is-hidden *::before, body.is-hidden *::after { animation-play-state: paused !important }
 @media (prefers-reduced-motion: reduce) {
   .hub-pod.is-working .hub-core-ring, .hub-pod.is-working .hub-beacon,
-  .flow, .role-card.is-working [data-robot] [class], .branch.working::after,
+  .flow::after, .flow.spur::after, .branch.working::after,
+  .role-card.is-working .robot-layers, .role-card.is-working .robot-layers > svg[class],
+  .role-card.is-working .robot-layers :is(.blink, .wave, .echo, .signal, .glint),
   .avatar .lamp.active::after, .threads:not([inert]) .lamp.active { animation: none }
   .role-toggle > svg, .threads { transition: none }
 }
@@ -282,7 +315,10 @@ main.map {
 .lane summary::after { content: '›'; color: var(--muted); font: 16px/1 sans-serif; padding: 0 2px }
 .lane[open] > summary::after { transform: rotate(90deg) }
 .lane summary b { margin-left: auto }
-.ticket { padding: 10px; margin-top: 6px; border-radius: 8px; display: grid; gap: 6px }
+.ticket { content-visibility: auto; contain-intrinsic-size: auto 115px; padding: 10px; margin-top: 6px; border-radius: 8px; display: grid; gap: 6px }
+.history-page { content-visibility: auto; contain-intrinsic-size: auto calc(var(--rows) * 121px) }
+.history-page .ticket { content-visibility: visible }
+.history > button { width: 100%; margin-top: 8px }
 .attention .ticket { background: color-mix(in srgb, var(--amber) 6%, var(--card)); border-color: color-mix(in srgb, var(--amber) 34%, var(--edge)) }
 .ticket h3 { font-size: 13px }
 .ticket .row { gap: 5px }
@@ -313,7 +349,6 @@ label :is(input, select, textarea) { font-size: 12px; color: var(--ink) }
 .config .card { scroll-margin-top: 176px }
 .config [data-role="scheduler"] { gap: 5px; overflow-wrap: anywhere }
 .config [data-role="scheduler"] small { line-height: 1.5 }
-#webhook, #github { border-top: 1px solid var(--line); padding-top: 9px }
 #github label.row { color: var(--ink); font-size: 12px; gap: 5px; cursor: pointer }
 #github input[type=checkbox] { flex: none; margin: 0 }
 #github .gh-accounts { gap: 4px; flex-wrap: wrap }
@@ -324,7 +359,7 @@ label :is(input, select, textarea) { font-size: 12px; color: var(--ink) }
 .config .save { width: 100%; min-height: 34px }
 dialog { width: min(340px, 94vw); border-radius: 13px; color: inherit; background: var(--card); border: 1px solid var(--line); padding: 16px }
 dialog::backdrop { background: #08080b9c }
-#toast { position: fixed; inset: auto 12px 14px; background: var(--card); padding: 12px; border-radius: 8px; border: 1px solid var(--line); box-shadow: 0 3px 18px #0003; z-index: 8 }
+#toast { pointer-events: none; position: fixed; inset: auto 12px 14px; background: var(--card); padding: 12px; border-radius: 8px; border: 1px solid var(--line); box-shadow: 0 3px 18px #0003; z-index: 8 }
 @media (max-width: 325px) {
   header { padding-inline: 9px }
   main { padding-inline: 9px }
@@ -348,6 +383,9 @@ fieldset { border: 0; padding: 0; margin: 0 }
 .release { display: grid; gap: 5px; padding-top: 9px; margin-top: 6px; border-top: 1px solid var(--line) }
 #purpose:empty { display: none }
 #bootstrap { gap: 6px }
+.remote-skill { min-width: 0; overflow-wrap: anywhere }
+.remote-skill p { margin: 6px 0 }
+.remote-skill button { max-width: 100%; white-space: normal }
 #bootstrap .primary { min-height: 32px }
 #bootstrap summary, #bot .manual summary { color: var(--muted); font-size: 11px }
 #bootstrap label, #bot .manual .double { margin-top: 6px }
@@ -391,6 +429,9 @@ nav button, .metrics button, .switch button, .role-toggle strong, .hub .jump { w
 .anomalies button { flex: 1 0 auto; white-space: nowrap }
 
 .native-card, .native-question { grid-template-columns: minmax(0, 1fr) }
+.native-sync { display: grid; gap: 4px; padding: 9px; border-inline-start: 3px solid currentColor;
+  background: color-mix(in srgb, currentColor 9%, var(--card)); border-radius: 6px; overflow-wrap: anywhere }
+.native-sync span { color: var(--ink); font-size: 12px }
 .native-card .decision-context { white-space: pre-wrap; font-size: 12px }
 .native-card > .ghost { justify-self: start; padding: 0; min-height: 22px }
 .native-link { background: var(--well); padding: 4px 7px; border-radius: 6px; text-align: left; font-size: 11px }
@@ -402,3 +443,29 @@ nav button, .metrics button, .switch button, .role-toggle strong, .hub .jump { w
 .native-option[aria-pressed=true] { background: color-mix(in srgb, var(--blue) 9%, var(--card)); border-color: var(--blue) }
 .native-option[aria-pressed=true] b { color: var(--card); background: var(--blue) }
 .native-question textarea { min-height: 44px }
+
+.quota { position: relative; padding-left: 23px }
+.quota-line { position: absolute; top: 0; left: 3px; width: 12px; height: 100%; color: var(--muted) }
+.thread-time { flex-wrap: wrap; justify-content: space-between; gap: 3px; font-variant-numeric: tabular-nums }
+.thread-time:empty { display: none }
+.progress-note { display: block; width: 100%; text-align: left; min-height: 22px; padding: 2px 4px }
+.progress-note span { display: block; white-space: pre-wrap; overflow-wrap: anywhere }
+.progress-note[aria-expanded=false] span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.heat-card { gap: 5px }
+.heat-switch { flex: none; width: 132px }
+.heat-switch button { white-space: nowrap }
+.heat-card .trend { background: none; padding: 4px 0; border-color: transparent }
+.section-tools { justify-content: flex-end }
+.section-tools button { min-height: 22px; padding: 2px 4px }
+.config-section { padding: 0 }
+.section-toggle {
+  width: 100%; border: 0; padding: 10px 9px; background: none; text-align: left;
+  font-size: 12px; line-height: 1.4; font-weight: 600
+}
+.section-toggle[aria-expanded=true] svg { transform: rotate(90deg) }
+.section-toggle .pill { max-width: 48%; font-size: 10px }
+.section-body { padding: 0 10px 10px }
+.section-body[hidden] { display: none }
+.section-body [data-role] { padding: 8px }
+#githubCount { white-space: nowrap }
+#bot [data-action=bots] { flex: none; white-space: nowrap }

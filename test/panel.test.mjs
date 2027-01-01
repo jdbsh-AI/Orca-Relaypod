@@ -44,6 +44,8 @@ function headerFixture() {
 // Drive the actual frame script through the same snapshot and delegated clicks as Orca.
 async function mount({
   pending = {},
+  storage,
+  clock = Date,
   locale = 'zh-CN',
   focusResult = { switched: 'workspace', reason: 'fallback', workspaceName: 'Main' },
   orders = [],
@@ -81,7 +83,7 @@ async function mount({
   }
   Object.assign(snapshot.config, config)
   if (liveBotWork) snapshot.config.attachedBot ??= { name: 'Bot', mode: 'observe' }
-  const events = {}
+  const events = { hidden: false }
   const elements = {
     header: headerFixture(),
     main: {
@@ -91,6 +93,8 @@ async function mount({
       },
       get innerHTML() { return this.markup },
       querySelectorAll(selector) {
+        if (selector === '[data-sync]') return [...this.markup.matchAll(/data-sync="([^"]+)"/g)]
+          .map(([, key]) => ({ dataset: { sync: key.replaceAll('&quot;', '"') } }))
         if (selector !== '[data-role]') return []
         const main = this
         return [...this.markup.matchAll(/data-role="(.*?)">/g)].map(([, role]) => ({
@@ -128,6 +132,9 @@ async function mount({
   const copied = []
   const root = { dataset: {}, className: scheme, classList: { contains: (name) => root.className === name } }
   await runInNewContext(source, {
+    Date: clock,
+    localStorage: storage,
+    TextEncoder,
     structuredClone,
     URLSearchParams,
     navigator: { clipboard: { writeText: async text => copied.push(text) } },
@@ -142,6 +149,7 @@ async function mount({
       }
     },
     document: {
+      get hidden() { return events.hidden },
       documentElement: root,
       querySelector: (selector) => elements[selector],
       addEventListener: (name, fn) => {
@@ -174,7 +182,7 @@ async function mount({
     },
     clearTimeout() {},
     setTimeout(fn, delay) {
-      if (delay === 5000) events.poll = fn
+      if ([2000, 5000].includes(delay)) { events.poll = fn; events.delay = delay }
       if (delay === 120) events.updated = fn
     }
   })
@@ -199,6 +207,44 @@ test('refresh, locale changes and Config snapshots preserve all three tab nodes'
     assert.equal(tabs().length, 3)
     assert.equal(button['aria-current'], 'true')
   }
+})
+
+test('the persistent brand row updates Bot attribution and clears it for unbound and demo boards', async () => {
+  const frame = await mount()
+  const badge = frame.header.parts.affiliation
+  const refresh = frame.header.parts.refresh
+  assert.match(frame.header.innerHTML, /Relaypod<\/h1>\s*<small [^>]*data-part="affiliation"><\/small>\s*<button [^>]*data-part="demo"/)
+  const check = expected => {
+    assert.equal(frame.header.parts.affiliation, badge)
+    assert.equal(frame.header.parts.refresh, refresh)
+    assert.equal(badge.hidden, !expected)
+    assert.equal(badge.textContent, expected)
+    assert.equal(badge.title, expected)
+    assert.doesNotMatch(frame.header.innerHTML, /<img|<script/)
+  }
+  const update = async () => {
+    frame.events['factory.updated']({})
+    await frame.events.updated()
+  }
+  check('')
+  const name = 'Studio "<img src=x>" & Team'
+  const environment = 'Host <script>'
+  for (const [locale, local, remote] of [['zh', '本机', '远端'], ['en', 'Local', 'Remote'], ['ja', 'ローカル', 'リモート']]) {
+    await frame.switchLocale(locale)
+    frame.snapshot.config.attachedBot = { botId: 'example', mode: 'observe', name }
+    await update()
+    check(local + ' · ' + name)
+    Object.assign(frame.snapshot.config.attachedBot, { transport: 'remote-items', environment, mode: 'workflow' })
+    await update()
+    check(remote + ' · ' + environment + ' · ' + name)
+  }
+  frame.snapshot.demo = true
+  await update()
+  check('')
+  frame.snapshot.demo = false
+  delete frame.snapshot.config.attachedBot
+  await update()
+  check('')
 })
 
 test('pending wake serializes writes while Loop and Config open synchronously', async () => {
@@ -271,6 +317,11 @@ if (process.env.PLAYWRIGHT_MODULE) test('Chrome delivers a single click across p
   try {
     const page = await browser.newPage({ viewport: { width: 320, height: 750 } })
     await page.addInitScript(snapshot => {
+      Object.defineProperty(navigator, 'clipboard', { value: undefined })
+      document.execCommand = action => {
+        window.fallbackCopy = document.activeElement.value
+        return action === 'copy'
+      }
       window.orca = { locale: 'zh', plugin: {
         request(name) {
           if (name === 'factory.models') return new Promise(resolve => { window.complete = resolve })
@@ -284,6 +335,20 @@ if (process.env.PLAYWRIGHT_MODULE) test('Chrome delivers a single click across p
     await buttons.first().waitFor()
     const original = await buttons.elementHandles()
     assert.equal(original.length, 3)
+    await page.evaluate(() => {
+      state.concurrency = { active: 2, limit: 2, available: 0 }
+      state.orders = ['a', 'b'].map(id => ({ id, title: id, stage: 'building', difficulty: 'easy' }))
+      state.roleThreads = { developer: [] }
+      render()
+    })
+    for (const n of [0, 1, 2]) {
+      if (n) await page.evaluate(() => {
+        state.roleThreads.developer.push({ kind: 'worker', title: 'Running', state: 'working' })
+        render()
+      })
+      assert.equal((await page.textContent('.quota')).trim(), '并行 Worker · ' + n + '/2')
+      assert.equal(await page.locator('.threads .lamp.active').count(), n)
+    }
     await page.click('[data-action=wake]')
     assert.equal(await page.evaluate(() => busy), true)
     for (const view of ['loop', 'map', 'config']) {
@@ -297,6 +362,11 @@ if (process.env.PLAYWRIGHT_MODULE) test('Chrome delivers a single click across p
       assert.ok(await buttons.evaluateAll((nodes, prior) =>
         nodes.length === 3 && nodes.every((node, i) => node === prior[i]), original))
     }
+    await page.click('[data-action=sections][data-value=open]')
+    assert.equal(await page.locator('.section-body:visible').count(), 7)
+    await page.click('[data-action=copyRule]')
+    assert.equal(await page.evaluate(() => window.fallbackCopy), 'Relaypod 调度唤醒')
+    assert.equal(await page.locator('main textarea').count(), 0)
     await page.evaluate(() => window.finishWake({}))
     await page.fill('#url', 'https://example.invalid/draft')
     await page.fill('[name=maxReviewRounds]', '7')
@@ -323,6 +393,7 @@ test('the guide isolates the previous board, escapes names and opens only the fo
   ]
   const frame = await mount({ config: { attachedBot }, focusedBot, bots })
   assert.equal(frame.main.className, 'guide')
+  assert.equal(frame.header.parts.affiliation.hidden, true)
   const guide = frame.main.innerHTML
   assert.match(guide, /尚未启用 Relaypod/)
   assert.match(guide, /为 B&#39;&lt;svg&gt;&amp; 一键套用流水线/)
@@ -338,6 +409,7 @@ test('the guide isolates the previous board, escapes names and opens only the fo
   frame.click({ action: 'preview' })
   await new Promise(setImmediate)
   assert.equal(frame.main.className, 'map')
+  assert.equal(frame.header.parts.affiliation.textContent, '本机 · ' + attachedBot.name)
   assert.equal(frame.header.parts.target.textContent, '跨 Bot 预览 · 唤醒目标「A"<img>&」')
   assert.equal(frame.header.parts.back.textContent, "返回「B'<svg>&」引导页")
   assert.match(frame.main.innerHTML, /data-action="wake" title="唤醒 A&quot;&lt;img&gt;&amp;"/)
@@ -345,6 +417,7 @@ test('the guide isolates the previous board, escapes names and opens only the fo
   frame.click({ action: 'returnGuide' })
   await new Promise(setImmediate)
   assert.equal(frame.main.innerHTML, guide)
+  assert.equal(frame.header.parts.affiliation.title, '')
   frame.click({ action: 'chooseBot' })
   await new Promise(setImmediate)
   assert.equal(frame.main.className, 'config')
@@ -524,6 +597,8 @@ test('only unmanaged active trees offer adoption, closed and reused trees never 
   assert.match(frame.main.innerHTML, /已取消/)
   assert.match(frame.main.innerHTML, /X&lt;Y/)
   frame.click({ action: 'tab', value: 'loop' })
+  assert.doesNotMatch(frame.main.innerHTML, /原 Worktree 待清理/)
+  frame.click({ action: 'jump', value: 'merged' })
   assert.match(frame.main.innerHTML, /fix\/a&amp;b/)
   assert.match(frame.main.innerHTML, /ssh:box/)
   assert.match(frame.main.innerHTML, /已纳管/)
@@ -549,18 +624,18 @@ test('Relay Orbit assets match the single-path tab and the color header logo', a
   assert.doesNotMatch(color + mono, /<script|<foreignObject|\son\w+=|href=|url\((?!#)/i)
 })
 
-test('Config opens with one Orca Bot card containing binding and Webhook controls', async () => {
+test('Config has independent Bot and Webhook sections with disabled controls before binding', async () => {
   const frame = await mount()
   frame.click({ action: 'tab', value: 'config' })
   await new Promise(setImmediate)
   const html = frame.main.innerHTML
-  assert.equal(html.match(/<h2>接入 Orca Bot<\/h2>/g)?.length, 1)
+  assert.equal(html.match(/<span class="grow">接入 Orca Bot<\/span>/g)?.length, 1)
   assert.doesNotMatch(html, /<h2>(调度 Bot|接入已有 Bot)<\/h2>/)
   const card = html.split('</section>')[0]
-  assert.match(card, /^<section class="card stack" id="bot">/)
+  assert.match(card, /<section class="card config-section" id="bot">/)
   assert.match(card, /0 个 Bot 未暂停.*Webhook 未配置/)
   assert.match(
-    card,
+    html,
     /data-action="attach".*id="webhook".*id="url".*data-action="saveHook".*data-action="testHook" disabled/s
   )
 })
@@ -611,7 +686,8 @@ test('live dispatches count once and render in role-specific lanes without order
   }
   const frame = await mount({ liveBotWork, roleThreads })
   assert.equal(frame.header.parts.incomplete.hidden, false)
-  assert.match(frame.header.parts.incomplete.textContent, /同步不完整/)
+  assert.match(frame.header.parts.syncLabel.textContent, /同步不完整/)
+  assert.equal(frame.header.parts.incomplete.title, frame.header.parts.syncLabel.textContent)
   assert.equal(frame.header.parts.running.textContent, '运转中')
   assert.equal(frame.header.parts.runningCount.textContent, 3)
   assert.equal(frame.header.parts.needs.textContent, '待你确认')
@@ -656,15 +732,15 @@ test('live refresh lights the trunk only down to working branches and stops on i
   assert.equal(frame.requests.length, 3)
 })
 
-test('motion uses only transforms, opacity and SVG dash offset with complete reduced-motion coverage', () => {
+test('motion uses only transforms and opacity with complete reduced-motion coverage', () => {
   const css = readFileSync(new URL('../panel/styles.css', import.meta.url), 'utf8')
-  assert.match(css, /stroke-dashoffset:\s*-16/)
+  assert.doesNotMatch(css, /stroke-dashoffset|transform-box:\s*fill-box/)
   const reduced = css.split('@media (prefers-reduced-motion: reduce)')[1].split('}')[0]
   for (const selector of [
     '.hub-pod.is-working .hub-core-ring',
     '.hub-pod.is-working .hub-beacon',
     '.flow',
-    '.role-card.is-working [data-robot] [class]',
+    '.role-card.is-working .robot-layers',
     '.threads:not([inert]) .lamp.active',
     '.branch.working::after',
     '.avatar .lamp.active::after'
@@ -673,7 +749,7 @@ test('motion uses only transforms, opacity and SVG dash offset with complete red
   assert.match(reduced, /animation:\s*none/)
   for (const [, body] of css.matchAll(/@keyframes \w+\s*\{((?:[^{}]|\{[^{}]*\})*)\}/g))
     for (const [, key] of body.matchAll(/([\w-]+)\s*:/g))
-      assert.ok(['opacity', 'transform', 'stroke-dashoffset'].includes(key))
+      assert.ok(['opacity', 'transform'].includes(key))
 })
 
 test('Config uses the selected model catalog, saves fixed choices and updates Map badges', async () => {
@@ -765,7 +841,7 @@ test('role gear uses self-contained SVG layers animated only on working cards', 
   const css = readFileSync(new URL('../panel/styles.css', import.meta.url), 'utf8')
   const { main } = await mount()
   assert.doesNotMatch(main.innerHTML, /role-card is-working/)
-  assert.ok(css.includes('.role-card.is-working [data-robot] [class] {'))
+  assert.ok(css.includes('.role-card.is-working .robot-layers > svg[class] {'))
   for (const [role, parts] of Object.entries({
     scheduler: ['bob', 'wave', 'echo', 'signal', 'blink'],
     planner: ['bob', 'pencil', 'blink', 'wave', 'echo'],
@@ -773,13 +849,14 @@ test('role gear uses self-contained SVG layers animated only on working cards', 
     reviewer: ['gaze', 'lens', 'glint'],
     acceptance: ['bob', 'stamp', 'spark']
   })) {
-    const svg = main.innerHTML.split('data-robot="' + role + '"')[1].split('</svg>')[0]
+    const svg = main.innerHTML.split('<span class="robot-layers">')
+      .map(layer => layer.split('</span>')[0]).find(layer => layer.includes('data-robot="' + role + '"'))
     assert.match(svg, /viewBox="0 0 48 48"/)
     assert.match(svg, /stroke="#111827"/)
     assert.doesNotMatch(svg, /<script|<foreignObject|\b(?:href|on\w+|id)=|url\(/i)
     for (const part of parts) {
       assert.ok(svg.includes('class="' + part + '"'), part)
-      assert.ok(css.includes('[data-robot] .' + part + ' { --motion:'), part)
+      assert.ok(css.includes(part === 'bob' ? '--motion: gentleBob' : '.robot-layers .' + part), part)
     }
   }
 })
@@ -819,7 +896,7 @@ test('GitHub intake is scoped to the attached workflow Bot and escapes every dyn
     assert.equal(edited.includes('id="githubEnabled" type="checkbox" checked'), enabled)
     assert.match(edited, /id="githubPr" type="checkbox" checked/)
     assert.doesNotMatch(edited, /<img|id="githubIssue" type="checkbox" checked/)
-    assert.equal(edited.match(/&quot;&gt;&lt;img/g).length, 5)
+    assert.equal(edited.match(/&quot;&gt;&lt;img/g).length, enabled ? 8 : 6)
   }
 })
 
@@ -1024,6 +1101,7 @@ test('bootstrap escapes repository options, Bot fields and errors, and disables 
   }
   const html = await open({})
   assert.match(html, /name="repoPath"[^]*value="\/&quot;&gt;&lt;img[^]*>&quot;&gt;&lt;img/)
+  assert.doesNotMatch(html, /remote-skill|copyRemoteSkill/)
   assert.match(html, /半自动起步[^]*全自动流转[^]*一键套用流水线/)
   assert.match(html, /独立工单库[^]*未安装[^]*未创建[^]*待粘贴 Copy URL/)
   assert.match(await open({ workflowBound: true, skillStatus: 'outdated' }), /一键补齐 \/ 同步[^]*需更新/)
@@ -1102,7 +1180,7 @@ test('remote Map uses seven calendar days and Loop, Config and the host badge es
     workspaces: [{ id: 'wt', name: 'Feature ' + attack, hostId: environment, kind: 'worktree' }],
     models: [{ agent: 'codex', model: 'remote-' + attack, efforts: ['high'] }]
   })
-  assert.match(frame.header.parts.remote.textContent, /远端 · Host <img/)
+  assert.match(frame.header.parts.affiliation.textContent, /远端 · Host <img/)
   assert.match(frame.main.innerHTML, /近 7 天合并[^]*?class="orange">2</)
   assert.match(frame.main.innerHTML, /Feature &lt;img/)
   assert.doesNotMatch(frame.main.innerHTML, /data-action="adopt"|<img /)
@@ -1247,7 +1325,7 @@ test('only live Worker rows expose steering and Loop escapes anomaly titles and 
   await new Promise(setImmediate)
   assert.doesNotMatch(frame.main.innerHTML, /<img/)
   assert.match(frame.main.innerHTML, /&lt;img src=x&gt;/)
-  assert.equal(frame.main.innerHTML.match(/data-action="reconcile"/g).length, 2)
+  assert.equal(frame.main.innerHTML.match(/data-action="reconcile"/g).length, 4)
   frame.click({ action: 'reconcile', value: 'planned', key: 'stale_dispatch', id })
   await new Promise(setImmediate)
   const index = frame.requests.indexOf('factory.order.reconcile')
@@ -1381,13 +1459,25 @@ test('native drafts survive a changed poll, escape every field and reset on a ne
   const payload = frame.payloads[frame.requests.indexOf('factory.item.answer')]
   assert.equal(payload.questionEventId, 'e3')
   assert.match(frame['#toast'].textContent, /Webhook.*Bot.*Orca/)
-  assert.doesNotMatch(markup(), /aria-pressed="true"|&gt;<\/textarea>/)
+  assert.match(markup(), /native-sync[^]*Second.*&lt;img onerror=alert/)
+  assert.doesNotMatch(markup(), /<img/)
+  assert.equal(markup().match(/class="native-option"[^>]*disabled/g).length, 4)
+  assert.equal(markup().match(/<textarea[^>]*disabled/g).length, 2)
+  assert.match(markup(), /data-action="nativeSend"[^>]*disabled/)
+  click('nativeSend')
+  assert.equal(frame.requests.filter(r => r === 'factory.item.answer').length, 1)
+  assert.equal(frame.events.delay, 2000)
+  await frame.events.poll()
+  assert.equal(frame.payloads.at(-1).refreshItems, true)
+  assert.match(markup(), /native-sync/)
   assert.deepEqual(JSON.parse(JSON.stringify(payload.answers)), [{ choices: [2], text: '' }, { choices: [2], text: attack }])
   click('nativeChoice', '0', '2')
   order.nativeQuestion = { ...q, eventId: 'e4', decisions: [], gist: '', text: attack }
   frame.snapshot.webhookConfigured = false
   await frame.events.poll()
-  assert.doesNotMatch(markup(), /<img|aria-pressed="true"|nativeSend/)
+  assert.equal(frame.events.delay, 5000)
+  assert.match(frame['#toast'].textContent, /Orca.*同步完成/)
+  assert.doesNotMatch(markup(), /native-sync|<img|aria-pressed="true"|nativeSend/)
   assert.match(markup(), /&lt;img.*[^]*<textarea[^>]*><\/textarea>[^]*nativeCopy/)
   frame.events.input({ target: { name: 'nativeText', dataset: { id: 'native', key: '0' }, value: 'Open reply' } })
   click('nativeCopy')
@@ -1410,4 +1500,326 @@ test('observe supports formatted copy and never sends', async () => {
   await new Promise(setImmediate)
   assert.deepEqual(frame.requests, ['factory.snapshot'])
   assert.deepEqual(frame.copied, ['[item:#15 event:e15]\n\nTarget?\n1. Web\n2. Mobile\nExtra'])
+})
+
+test('collapsed Config keeps all editable fields, and Map opens and focuses the requested role', async () => {
+  const f = await mount({ config: { attachedBot: { botId: 'example', mode: 'workflow', name: 'Studio' } } })
+  f.click({ action: 'tab', value: 'config' })
+  await new Promise(setImmediate)
+  assert.equal(f.main.innerHTML.match(/data-action="section"/g).length, 7)
+  assert.match(f.main.innerHTML, /data-value="bot" aria-expanded="true"/)
+  assert.equal(f.main.innerHTML.match(/aria-expanded="false"/g).length, 6)
+  f.click({ action: 'sections', value: 'open' })
+  const fields = { mode: 'auto', mergePolicy: 'auto-merge-after-review', maxReviewRounds: 5,
+    maxConcurrency: 4, maxAutoRetries: 0, stateFile: '/fixture/board.json' }
+  for (const [name, value] of Object.entries(fields)) f.events.input({ target: {
+    name, value, type: typeof value, valueAsNumber: value, closest: selector => selector === '#settings'
+  } })
+  f.events.input({ target: { name: 'hard', value: 'low', closest: () => ({ dataset: { role: 'developer' } }) } })
+  f.click({ action: 'sections', value: 'close' })
+  await f.events.poll()
+  f.click({ action: 'tab', value: 'config' })
+  assert.equal(f.main.innerHTML.match(/aria-expanded="false"/g).length, 7)
+  f.events.submit({ preventDefault() {} })
+  await new Promise(setImmediate)
+  const data = f.payloads[f.requests.indexOf('factory.config.save')]
+  for (const [name, value] of Object.entries(fields))
+    assert.equal(name === 'stateFile' ? data.stateFile : data.config[name], value)
+  assert.deepEqual(Object.keys(data.config.roles).sort(), ['acceptance', 'developer', 'planner', 'reviewer'])
+  assert.equal(data.config.roles.developer.effortMap.hard, 'low')
+  f.click({ action: 'tab', value: 'map' })
+  const actions = []
+  f.elements['[data-role=reviewer]'] = { scrollIntoView() { actions.push('scroll') }, focus() { actions.push('focus') } }
+  f.click({ action: 'role', value: 'reviewer' })
+  assert.match(f.main.innerHTML, /data-value="roles" aria-expanded="true"/)
+  assert.deepEqual(actions, ['scroll', 'focus'])
+})
+
+test('Map quota uses working Workers only and progress details are local, escaped and activity-aware', async () => {
+  const now = Date.now()
+  const items = [{ kind: 'bot-chat', state: 'working' }, { kind: 'worker', state: 'waiting' }]
+  const frame = await mount({ roleThreads: { developer: items }, liveBotWork: { items: [], workers: [] } })
+  frame.snapshot.concurrency = { active: 2, limit: 2, available: 0 }
+  await frame.events.poll()
+  assert.match(frame.main.innerHTML, /并行 Worker · 0\/2/)
+  const thread = { kind: 'worker', state: 'working', dispatchId: 'ctx_a', startedAt: now - 4320000,
+    lastActivityAt: now - 720000, progressNote: '<img onerror=1>' }
+  items.push(thread)
+  await frame.events.poll()
+  assert.match(frame.main.innerHTML, /并行 Worker · 1\/2/)
+  assert.match(frame.main.innerHTML, /1h 12m[^]*12m 无进展[^]*&lt;img onerror=1&gt;/)
+  assert.doesNotMatch(frame.main.innerHTML, /<img/)
+  const before = frame.requests.length
+  frame.click({ action: 'progress', id: 'ctx_a' })
+  assert.equal(frame.requests.length, before)
+  thread.progressUpdatedAt = now
+  await frame.events.poll()
+  assert.doesNotMatch(frame.main.innerHTML, /无进展/)
+  delete thread.lastActivityAt
+  delete thread.progressUpdatedAt
+  await frame.events.poll()
+  assert.doesNotMatch(frame.main.innerHTML, /无进展/)
+})
+
+test('PR heatmap is lazy, preserves its range across polls and leaves order stats intact on failure', async () => {
+  const pending = { 'factory.github.merges': Promise.withResolvers() }
+  const frame = await mount({ pending, liveBotWork: { items: [], workers: [] },
+    config: { githubIntake: { repo: 'org/project' } } })
+  assert.deepEqual(frame.requests, ['factory.snapshot'])
+  frame.click({ action: 'heatSource', value: 'pr' })
+  assert.equal(frame.requests.at(-1), 'factory.github.merges')
+  const prMergeWindows = snapshotStats([{ stage: 'merged', mergedAt: new Date().toISOString() }]).mergeWindows
+  pending['factory.github.merges'].resolve({ prMergeWindows })
+  await new Promise(setImmediate)
+  frame.click({ action: 'mergeRange' })
+  await frame.events.poll()
+  assert.match(frame.main.innerHTML, /data-value="pr" aria-pressed="true"[^]*data-range="30d"[^]*class="orange">1</)
+  pending['factory.github.merges'] = { promise: Promise.resolve({ prMergeWindows: null }) }
+  frame.click({ action: 'refresh' })
+  await new Promise(setImmediate)
+  assert.match(frame.main.innerHTML, /GitHub PR 暂不可用/)
+  frame.click({ action: 'heatSource', value: 'orders' })
+  assert.match(frame.main.innerHTML, /data-range="30d"[^]*class="orange">0</)
+})
+
+test('empty question IDs cannot reuse answers after the number of questions changes', async () => {
+  const q = { itemNumber: 5, eventId: '', gist: 'Help', text: '', links: [], decisions: [] }
+  const order = { ...decisionOrder, id: 'question', nativeQuestion: q }
+  const f = await mount({ orders: [order], liveBotWork: { items: [], workers: [] } })
+  f.click({ action: 'tab', value: 'loop' })
+  f.events.input({ target: { name: 'nativeText', dataset: { id: order.id, key: '0' }, value: 'old answer' } })
+  q.decisions = ['Choose', 'Explain'].map(question => ({ question, replies: [] }))
+  await f.events.poll()
+  assert.equal(f.main.innerHTML.match(/<textarea/g).length, 2)
+  assert.doesNotMatch(f.main.innerHTML, /old answer/)
+})
+
+test('Webhook guidance names the rule and exact host, and stale policies invite an upgrade', async () => {
+  for (const locale of ['en', 'ja', 'zh']) {
+    const bot = { id: 'bot', name: 'Studio <img>', environment: 'Remote <img>' }
+    const frame = await mount({ locale, bots: [bot], bootstrap: { botId: bot.id, environment: bot.environment,
+      workflowBound: true, skillStatus: 'current', automation: { exists: true, policyStatus: 'outdated' } } })
+    frame.click({ action: 'tab', value: 'config' })
+    assert.match(frame.main.innerHTML, /Automations[^]*Bot · Studio &lt;img&gt;[^]*Remote &lt;img&gt;[^]*Copy URL/)
+    if (locale === 'zh') assert.match(frame.main.innerHTML, /有新版规程可同步/)
+    frame.click({ action: 'copyRule' })
+    assert.deepEqual(frame.copied, ['Relaypod 调度唤醒'])
+  }
+})
+
+test('GitHub groups workspace and managed entries before owners and filters without mutating edits', async () => {
+  const repoCandidates = ['other/a', 'org/b', 'studio/one', 'org/c', 'studio/two']
+  const repoEntries = repoCandidates.map((nameWithOwner, i) => ({
+    nameWithOwner, source: ['gh', 'gh', 'managed', 'gh', 'orca-repo'][i], isPrivate: i === 1
+  }))
+  const f = await mount({ config: { attachedBot: { name: 'Studio', mode: 'workflow', botId: 'a' } },
+    githubStatus: { connected: true, repoCandidates, repoEntries } })
+  f.click({ action: 'tab', value: 'config' })
+  await new Promise(setImmediate)
+  assert.match(f.main.innerHTML, /optgroup label="当前工作区关联仓库"[^]*studio\/one[^]*studio\/two[^]*optgroup label="other"[^]*optgroup label="org"/)
+  const input = { id: 'githubRepo', value: 'org/not-in-list' }
+  const groups = ['org', 'other', 'studio'].map(owner => ({
+    children: repoCandidates.filter(repo => repo.startsWith(owner + '/')).map(value => ({ value }))
+  }))
+  Object.assign(f.elements, {
+    '#githubRepos': { querySelectorAll: () => groups }, '#githubRepo': input, '#githubEnabled': { checked: true }, '#githubCount': {},
+    '#githubIssue': { checked: true }, '#githubPr': { checked: false }, '#githubAuthor': { value: 'person' }
+  })
+  f.events.input({ target: input })
+  const count = f.requests.length
+  f.events.input({ target: { id: 'githubFilter', value: 'ORG/' } })
+  assert.equal(f.elements['#githubCount'].textContent, '2 / 5')
+  assert.match(f.main.innerHTML, /org\/b[^]*私有[^]*org\/c/)
+  assert.deepEqual(groups.filter(g => !g.hidden).flatMap(g => g.children.map(o => o.value)), ['org/b', 'org/c'])
+  assert.ok(groups.slice(1).every(g => g.children.every(o => o.hidden)))
+  assert.equal(f.requests.length, count)
+  f.click({ action: 'tab', value: 'config' })
+  assert.match(f.main.innerHTML, /value="org\/not-in-list"[^]*value="person"/)
+})
+
+test('native sync survives identical frames, times out, retries and settles only on fresh evidence', async () => {
+  let now = 100000
+  const q = { itemNumber: 1, eventId: 'event', links: [], decisions: [], text: 'Question' }
+  const frame = await mount({ clock: class extends Date { static now() { return now } },
+    orders: [{ ...decisionOrder, id: 'native', nativeQuestion: q }], webhookConfigured: true,
+    liveBotWork: { stale: false }, config: { attachedBot: { mode: 'workflow', botId: 'bot' } },
+    pending: { 'factory.item.answer': { promise: Promise.resolve({ sent: true }) } } })
+  frame.click({ action: 'tab', value: 'loop' })
+  frame.events.input({ target: { name: 'nativeText', dataset: { id: 'native', key: '0' }, value: 'Reply' } })
+  const send = async () => { frame.click({ action: 'nativeSend', id: 'native' }); await new Promise(setImmediate) }
+  await send()
+  now += 5000
+  await frame.events.poll()
+  assert.match(frame.main.innerHTML, /native-sync[^]*Reply/)
+  now += 55000
+  await frame.events.poll()
+  assert.equal(frame.events.delay, 5000)
+  now += 31000
+  await frame.events.poll()
+  assert.match(frame.main.innerHTML, /超时[^]*data-action="nativeSend"[^>]*>重新发送/)
+  assert.doesNotMatch(frame.main.innerHTML, /data-action="nativeSend"[^>]*disabled/)
+  await send()
+  assert.equal(frame.requests.filter(r => r === 'factory.item.answer').length, 2)
+  assert.equal(frame.events.delay, 2000)
+  frame.snapshot.orders = []
+  frame.snapshot.liveBotWork.stale = true
+  await frame.events.poll()
+  assert.doesNotMatch(frame['#toast'].textContent, /同步完成/)
+  frame.snapshot.liveBotWork.stale = false
+  await frame.events.poll()
+  assert.match(frame['#toast'].textContent, /同步完成/)
+  assert.equal(frame.events.delay, 5000)
+})
+
+test('hidden event bursts and a scheduled poll produce one visible catch-up', async () => {
+  const frame = await mount({ liveBotWork: { workers: [], items: [] } })
+  const { events, requests } = frame
+  events.hidden = true
+  events.visibilitychange()
+  for (let n = 0; n < 100; n++) {
+    events['factory.updated']({})
+    events['workspace.created']({})
+    events['workspace.removed']({})
+  }
+  await events.poll()
+  assert.equal(requests.length, 1)
+  assert.equal(events.updated, undefined)
+  events.hidden = false
+  await events.visibilitychange()
+  await events.visibilitychange()
+  assert.equal(requests.length, 2)
+})
+
+test('Loop history is lazy, reuses sticker symbols and only requests the missing archive on click', async () => {
+  const merged = n => ({
+    id: 'order-' + n, title: 'Delivered ' + n, stage: 'merged', difficulty: 'medium'
+  })
+  const pending = { 'factory.orders.archive': { promise: Promise.resolve({ orders: [merged(21)] }) } }
+  const frame = await mount({ pending, liveBotWork: { items: [], workers: [] },
+    orders: Array.from({ length: 20 }, (_, i) => merged(i + 1)) })
+  Object.assign(frame.snapshot, { mergedTotal: 21, archiveToken: 'page', etag: 'board' })
+  await frame.events.poll()
+  frame.click({ action: 'tab', value: 'loop' })
+  const lane = () => frame.main.innerHTML.split('id="merged"')[1].split('</details>')[0]
+  assert.match(lane(), /<b>21<\/b>/)
+  assert.doesNotMatch(lane(), /<article|history/)
+  frame.click({ action: 'jump', value: 'merged' })
+  assert.equal(lane().match(/<use href="#rp-robot-/g).length, 20)
+  assert.match(lane(), /加载其余 1 条历史/)
+  assert.ok(!frame.requests.includes('factory.orders.archive'))
+  frame.click({ action: 'archive' })
+  await new Promise(setImmediate)
+  assert.equal(frame.payloads.at(-1).archiveToken, 'page')
+  assert.equal(lane().match(/<article/g).length, 21)
+  assert.doesNotMatch(lane(), /data-action="archive"/)
+  const markup = frame.main.innerHTML
+  pending['factory.snapshot'] = { promise: Promise.resolve({ unchanged: true, etag: 'board' }) }
+  await frame.events.poll()
+  assert.equal(frame.payloads.at(-1).ifNoneMatch, 'board')
+  assert.equal(frame.main.innerHTML, markup)
+})
+
+test('Config entry requests setup without GitHub until its section opens', async () => {
+  const frame = await mount({ liveBotWork: { items: [], workers: [] },
+    config: { attachedBot: { botId: 'a', name: 'Studio', mode: 'workflow' } } })
+  delete frame.snapshot.bots
+  await frame.events.poll()
+  assert.equal(frame.payloads.at(-1).view, 'map')
+  frame.click({ action: 'tab', value: 'config' })
+  await new Promise(setImmediate)
+  const setup = frame.payloads[frame.requests.lastIndexOf('factory.snapshot')]
+  assert.equal(setup.view, 'config')
+  assert.ok(!setup.refreshGithub && !setup.includeGithub)
+  frame.click({ action: 'section', value: 'github' })
+  assert.equal(frame.payloads.at(-1).includeGithub, true)
+  assert.ok(!frame.payloads.at(-1).refreshGithub)
+})
+
+test('returning to the workflow Bot in an open GitHub section requests status immediately', async () => {
+  const frame = await mount({ liveBotWork: { items: [], workers: [] },
+    config: { attachedBot: { botId: 'a', name: 'Studio', mode: 'workflow' } },
+    bots: [{ id: 'a', name: 'Studio' }, { id: 'b', name: 'Other' }] })
+  frame.click({ action: 'tab', value: 'config' })
+  frame.click({ action: 'section', value: 'github' })
+  await new Promise(setImmediate)
+  const choose = value => frame.events.input({ target: { name: 'botId', value } })
+  await choose('b')
+  await frame.events.poll()
+  const start = frame.requests.length
+  await choose('a')
+  const index = frame.requests.indexOf('factory.snapshot', start)
+  assert.ok(index >= start)
+  assert.equal(frame.payloads[index].includeGithub, true)
+  assert.equal(frame.payloads[index].botId, 'a')
+})
+
+test('preview restores before the first reply, stays read-only until both guards arrive and excludes free text', async () => {
+  const data = new Map()
+  const storage = {
+    getItem: key => data.get(key), setItem: (key, value) => data.set(key, value), removeItem: key => data.delete(key)
+  }
+  const prefix = 'relaypod:cache:v1:'
+  const config = { attachedBot: { botId: 'fixture', name: 'Studio', mode: 'workflow', chatId: 'private' } }
+  const live = await mount({ storage, config, liveBotWork: { stale: false },
+    orders: [{ id: 'private', title: 'private', stage: 'planned', difficulty: 'medium' }],
+    roleThreads: { developer: [{ kind: 'worker', state: 'working', title: 'private', progressNote: 'private' }] } })
+  for (let i = 0; i < 10; i++) {
+    Object.assign(live.snapshot, { token: live.snapshot.orders[0].id, note: 'private', webhookUrl: 'private', nativeDrafts: 'private' })
+    live.snapshot.config.attachedBot.botId = 'studio' + i
+    await live.events.poll()
+  }
+  assert.equal(data.size, 10)
+  assert.equal(data.get(prefix + 'lastBot'), prefix + 'local:studio9')
+  assert.ok(!data.has(prefix + 'local:studio1'))
+  assert.ok([...data.values()].every(s => Buffer.byteLength(s) <= 25000))
+  assert.doesNotMatch(JSON.stringify([...data]), /private|token|webhook|nativeDrafts|pendingAnswers|githubDraft|note/i)
+  const before = [...data]
+  live.snapshot.demoMode = true
+  live.snapshot.config.attachedBot.botId = 'demo'
+  await live.events.poll()
+  assert.deepEqual([...data], before)
+  const reply = Promise.withResolvers()
+  const pending = { 'factory.snapshot': reply }
+  const initial = mount({ storage, config, pending })
+  reply.resolve({ ...live.snapshot, focusRevision: undefined, demoMode: false })
+  const frame = await initial
+  assert.match(frame.main.innerHTML, /class="card hub/)
+  assert.equal(frame.header.parts.refresh['aria-busy'], 'true')
+  assert.equal(frame.header.parts.auto.disabled, true)
+  frame.click({ action: 'switch', key: 'mode', value: 'auto' })
+  frame.click({ action: 'new' })
+  assert.equal(frame.dialog.open, false)
+  assert.deepEqual(frame.requests, ['factory.snapshot'])
+  frame.click({ action: 'tab', value: 'loop' })
+  assert.match(frame.main.innerHTML, /class="lane/)
+  delete pending['factory.snapshot']
+  await frame.events.poll()
+  assert.equal(frame.header.parts.auto.disabled, false)
+  assert.equal(frame.header.parts.refresh['aria-busy'], 'false')
+  for (const broken of [{ getItem() { throw Error('disabled') } },
+    { ...storage, setItem() { throw Error('quota') } }]) {
+    const liveOnly = await mount({ config, storage: broken })
+    assert.match(liveOnly.main.innerHTML, /class="card hub/)
+    assert.equal(liveOnly.header.parts.auto.disabled, false)
+  }
+})
+
+test('remote chat intake is collapsed and copies plain text only on request', async () => {
+  const content = '<img src=x>\n原文\n'
+  const frame = await mount({
+    pending: { 'factory.remoteSkill.read': { promise: Promise.resolve({ content }) } },
+    bots: [{ id: 'bot', name: 'Remote', environment: 'Lab' }],
+    bootstrap: { botId: 'bot', environment: 'Lab', isLocal: false }
+  })
+  frame.click({ action: 'tab', value: 'config' })
+  await new Promise(setImmediate)
+  assert.match(frame.main.innerHTML, /<details class="remote-skill">\s*<summary>聊天任务自动入流水线（可选）<\/summary>/)
+  assert.match(frame.main.innerHTML, /skills\/relaypod-remote-scheduler\/SKILL.md[^]*data-action="copyRemoteSkill"/)
+  assert.ok(!frame.requests.includes('factory.remoteSkill.read'))
+  frame.click({ action: 'copyRemoteSkill' })
+  await new Promise(setImmediate)
+  assert.equal(frame.requests.filter(name => name === 'factory.remoteSkill.read').length, 1)
+  assert.deepEqual(frame.copied, [content])
+  assert.match(frame['#toast'].textContent, /已复制远端 Skill/)
+  assert.doesNotMatch(frame.main.innerHTML, /<img/)
 })
